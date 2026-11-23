@@ -70,7 +70,8 @@ async function migrate(database: typeof db) {
 
 beforeAll(async () => {
   const entry = fileURLToPath(new URL('../src/index.ts', import.meta.url));
-  const bundle = await build({ entryPoints: [entry], bundle: true, write: false, format: 'esm', target: 'es2022' });
+  const bundle = await build({ entryPoints: [entry], bundle: true, write: false, format: 'esm', target: 'es2022',
+    external: ['cloudflare:workers'] });
   workerCode = bundle.outputFiles[0].text;
   worker = new Miniflare({
     modules: true, script: workerCode, compatibilityDate: '2025-10-01',
@@ -332,5 +333,47 @@ it('requires configured verification for publishing and responding, and keeps fa
     expect(await database.prepare("SELECT COUNT(*) FROM events WHERE type='respond'").first('COUNT(*)')).toBe(1);
   } finally {
     await verified.dispose();
+  }
+});
+it('runs both independent rollups from one scheduled event through the demo maintenance binding', async () => {
+  const shared = { modules: true as const, compatibilityDate: '2025-10-01' };
+  const pair = new Miniflare({
+    cf: false,
+    workers: [
+      {
+        ...shared, name: 'primary', d1Databases: { DB: 'primary-db' },
+        serviceBindings: { DEMO_MAINTENANCE: { name: 'demo', entrypoint: 'DailyMaintenance' } },
+        modules: [
+          {
+            type: 'ESModule', path: 'trigger.mjs', contents: [
+              "import app from './app.mjs';",
+              'export default { async fetch(req, env) {',
+              '  const pending = [];',
+              '  app.scheduled({}, env, { waitUntil: (task) => pending.push(task) });',
+              '  await Promise.all(pending); return new Response("completed");',
+              '}};',
+            ].join('\n'),
+          },
+          { type: 'ESModule', path: 'app.mjs', contents: workerCode },
+        ],
+      },
+      { ...shared, name: 'demo', script: workerCode, d1Databases: { DB: 'demo-db' } },
+    ],
+  });
+  try {
+    const primary = await pair.getD1Database('DB', 'primary'), demo = await pair.getD1Database('DB', 'demo');
+    for (const [database, name] of [[primary, 'primary'], [demo, 'demo']] as const) {
+      await migrate(database);
+      await database.prepare("INSERT INTO events(type,poll_id,ts) VALUES('pageview',?,unixepoch()-86400)").bind(name).run();
+    }
+    for (let i = 0; i < 2; i++) {
+      expect(await (await pair.dispatchFetch(origin)).text()).toBe('completed');
+    }
+    for (const [database, name] of [[primary, 'primary'], [demo, 'demo']] as const) {
+      expect((await database.prepare('SELECT poll_id,pv FROM event_daily').all()).results).toEqual([{ poll_id: name, pv: 1 }]);
+    }
+    expect((await (await pair.getWorker('demo')).fetch(origin + '/rollup')).status).toBe(404);
+  } finally {
+    await pair.dispose();
   }
 });

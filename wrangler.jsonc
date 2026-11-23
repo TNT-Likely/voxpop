@@ -44,6 +44,20 @@
   },
   "observability": {
     "enabled": true
+  },
+  // BeeCount's existing Worker also invokes the demo's rollup through a private service binding.
+  // Single-instance installations use the top-level configuration.
+  "env": {
+    "beecount": {
+      "name": "voxpop",
+      "d1_databases": [{ "binding": "DB", "database_name": "voxpop", "database_id": "e97ec696-c969-4329-97e5-6f78c20a6b27" }],
+      "services": [{ "binding": "DEMO_MAINTENANCE", "service": "voxpop-demo", "entrypoint": "DailyMaintenance" }],
+      "vars": { "SAMPLE_RATE": "1.0", "TURNSTILE_SITE_KEY": "0x4AAAAAAFpzG4Y9x81SH7Pr" },
+      "ratelimits": [
+        { "name": "RL", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } },
+        { "name": "RL_LOGIN", "namespace_id": "1002", "simple": { "limit": 5, "period": 60 } }
+      ]
+    }
   }
   // 密钥用 `npx wrangler secret put` 配置：ADMIN_KEY、SERVER_SALT
   // Turnstile（可选）：Dashboard -> Turnstile 免费创建站点（域名填本站两个入口），

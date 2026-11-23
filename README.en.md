@@ -76,6 +76,8 @@ Open `http://localhost:8787`. Run `npm run typecheck` to check the TypeScript co
 
 To enable Turnstile, create a site for the hostnames of your own deployment. Put its `TURNSTILE_SITE_KEY` in the `vars` section of `wrangler.jsonc`, set its private key with `npx wrangler secret put TURNSTILE_SECRET_KEY`, then deploy. Clear or replace the sample site key when setting up your own deployment.
 
+The hosted demo and BeeCount each have their own Worker and D1 database. Migrate each database, deploy `voxpop-demo` using the demo configuration, then run `npm run deploy -- --env beecount` for `voxpop.beejz.com`. BeeCount’s existing daily Cron invokes the demo’s `DailyMaintenance` entrypoint through the `DEMO_MAINTENANCE` service binding. Each instance aggregates its own data. Single-instance installations use the default deployment command above.
+
 ## Website and app integration
 
 The Distribution tab provides script, npm and iframe examples. Replace the origin with your VoxPop host and `POLL_ID` with the poll ID. The script adjusts the iframe height as the content changes.

@@ -1,5 +1,6 @@
 export type Env = {
   DB: D1Database;
+  DEMO_MAINTENANCE?: Service<import('./index').DailyMaintenance>;
   /** Rate Limiting binding（wrangler.jsonc ratelimits），不可用时为空 */
   RL?: { limit(input: { key: string }): Promise<{ success: boolean }> };
   /** 登录专用限流（更严格） */

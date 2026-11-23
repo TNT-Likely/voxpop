@@ -78,6 +78,8 @@ npm run dev
 
 可选的人机校验需要同一 Turnstile 站点的一对密钥。在 Cloudflare 为实际域名创建站点，把自己的 `TURNSTILE_SITE_KEY` 写入 `wrangler.jsonc` 的 `vars`，用 `npx wrangler secret put TURNSTILE_SECRET_KEY` 设置私钥，再部署。使用公开示例配置自部署时，清空或替换其中的示例站点密钥。
 
+本站的演示版与 BeeCount 版各用一个 Worker 和一套 D1。先用演示实例的配置部署 `voxpop-demo`，再用 `npm run deploy -- --env beecount` 更新 `voxpop.beejz.com`。两端分别迁移数据库。BeeCount 每日的 Cron 通过服务绑定 `DEMO_MAINTENANCE` 调用演示实例的 `DailyMaintenance` 入口，两个实例各自完成统计归档，共用一个定时任务名额。自部署单实例可继续使用上面的默认配置。
+
 ## 网站与 App 接入
 
 工作台的「分发」页提供可直接复制的脚本、npm 和 iframe 示例。把域名替换成自己的 VoxPop 部署，把 `POLL_ID` 换成问卷 ID。脚本会自动适配 iframe 高度。

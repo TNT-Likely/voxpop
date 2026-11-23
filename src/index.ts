@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { Env } from './types';
 import { layout, notFoundBody } from './lib/html';
 import { pages } from './routes/pages';
@@ -23,6 +24,13 @@ app.onError((err, c) => {
   return c.text('internal error', 500);
 });
 
+/** A service binding can run this instance's maintenance without access to its database or admin key. */
+export class DailyMaintenance extends WorkerEntrypoint<Env> {
+  rollup() {
+    return runDailyRollup(this.env);
+  }
+}
+
 export default {
   fetch: app.fetch,
   /** Cron Trigger：每日聚合 events 到 event_daily 并清理过期明细 */
@@ -30,6 +38,9 @@ export default {
     ctx.waitUntil(
       runDailyRollup(env).then((r) => console.log('voxpop rollup:', JSON.stringify(r)))
     );
+    if (env.DEMO_MAINTENANCE) {
+      ctx.waitUntil(env.DEMO_MAINTENANCE.rollup().then((r) => console.log('voxpop demo rollup:', JSON.stringify(r))));
+    }
   },
 };
 

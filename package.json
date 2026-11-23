@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "db:local": "wrangler d1 execute voxpop --local --file=./migrations/0001_init.sql",
-    "db:remote": "wrangler d1 execute voxpop --remote --file=./migrations/0001_init.sql",
+    "db:local": "node scripts/migrate.mjs --local",
+    "db:remote": "node scripts/migrate.mjs --remote",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
@@ -16,7 +16,9 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.0.0",
+    "esbuild": "0.27.3",
     "gifenc": "^1.0.3",
+    "miniflare": "4.20260426.0",
     "pngjs": "^7.0.0",
     "typescript": "^5.6.0",
     "vitest": "^4.1.12",

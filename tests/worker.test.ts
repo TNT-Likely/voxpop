@@ -1,0 +1,336 @@
+import { randomUUID } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { Miniflare } from 'miniflare';
+import { unstable_splitSqlQuery } from 'wrangler';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { getCrossAnalysis, getDailySeries, getPoll, getPollPageviews, type ResultsPayload } from '../src/lib/db';
+
+const origin = 'https://voxpop.test';
+const password = 'local-regression-admin';
+const questions = [
+  { type: 'single', title: '入口', titleEn: 'Entry', optionsText: '首页\n应用', optionsTextEn: 'Home\nApp' },
+  { type: 'multi', title: '偏好', titleEn: 'Preferences', required: false, maxChoices: 2, options: [
+    { label: '甲', labelEn: 'Alpha' }, { label: '乙' }, { label: '丙', labelEn: 'Gamma' },
+  ] },
+  { type: 'cascade', title: '地区', titleEn: 'Region', required: false, options: [
+    { label: '亚洲', labelEn: 'Asia' }, { label: '东亚', labelEn: 'East Asia', depth: 1 },
+    { label: '上海', labelEn: 'Shanghai', depth: 2 }, { label: '欧洲', labelEn: 'Europe' },
+  ] },
+  { type: 'text', title: '备注', titleEn: 'Note', required: false },
+];
+
+let worker: Miniflare;
+let workerCode: string;
+let db: Awaited<ReturnType<Miniflare['getD1Database']>>;
+let adminCookie: string;
+const visitor = () => 'vp_vid=' + randomUUID();
+const fetchPage = (path: string, init: RequestInit = {}) => worker.dispatchFetch(origin + path, { redirect: 'manual', ...init });
+const post = (path: string, body: unknown, cookie = '', extraHeaders: Record<string, string> = {}) =>
+  fetchPage(path, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin, cookie, ...extraHeaders },
+    body: JSON.stringify(body),
+  });
+const asAdmin = () => ({ headers: { cookie: adminCookie } });
+const pollBody = (overrides: Record<string, unknown> = {}) => ({
+  title: '产品调研', titleEn: 'Product survey', questions, ...overrides,
+});
+
+interface PollPage {
+  locale: string;
+  view: string;
+  receipt: string | null;
+  results: ResultsPayload | null;
+  questions: { id: string; options: { id: string; label: string }[] }[];
+}
+async function pollPage(path: string, headers: Record<string, string> = {}): Promise<PollPage> {
+  const res = await fetchPage(path, { headers });
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  const data = html.match(/<script\b[^>]*\bid="vp-data"[^>]*>([^<]*)<\/script>/);
+  expect(data, 'poll page embeds its client state').not.toBeNull();
+  return JSON.parse(data![1]);
+}
+
+async function createAdminPoll(overrides: Record<string, unknown> = {}) {
+  const response = await post('/api/admin/polls', pollBody(overrides), adminCookie);
+  expect(response.status).toBe(200);
+  return (await response.json() as { id: string }).id;
+}
+
+async function migrate(database: typeof db) {
+  const dir = new URL('../migrations/', import.meta.url);
+  const migrations = (await readdir(dir)).filter(name => name.endsWith('.sql')).sort();
+  for (const file of migrations) {
+    const sql = await readFile(new URL(file, dir), 'utf8');
+    await database.batch(unstable_splitSqlQuery(sql).map(statement => database.prepare(statement)));
+  }
+}
+
+beforeAll(async () => {
+  const entry = fileURLToPath(new URL('../src/index.ts', import.meta.url));
+  const bundle = await build({ entryPoints: [entry], bundle: true, write: false, format: 'esm', target: 'es2022' });
+  workerCode = bundle.outputFiles[0].text;
+  worker = new Miniflare({
+    modules: true, script: workerCode, compatibilityDate: '2025-10-01',
+    cf: false, cache: true, d1Databases: ['DB'], bindings: { ADMIN_KEY: password, SERVER_SALT: 'local-regression-salt' },
+    outboundService: () => new Response('External fetch disabled in local tests', { status: 502 }),
+  });
+  db = await worker.getD1Database('DB');
+  await migrate(db);
+  const login = await fetchPage('/admin/login', {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin },
+    body: new URLSearchParams({ password }).toString(),
+  });
+  expect([302, 303]).toContain(login.status);
+  adminCookie = login.headers.getSetCookie().find(value => value.startsWith('vp_admin='))!.split(';')[0];
+}, 30_000);
+
+afterAll(async () => { await worker?.dispose(); });
+
+it('records one response and one event under contention, and counts respondents for each question', async () => {
+  const id = await createAdminPoll({ resultPolicy: 'after_vote', extraKeys: 'source,campaign' });
+  const cookie = visitor();
+  const endpoint = '/api/polls/' + id;
+  const form = await pollPage('/p/' + id + '?lang=en', { cookie });
+  expect(form.results).toBeNull();
+  expect((await fetchPage(endpoint + '/results')).status).toBe(403);
+  const [single, multi, cascade, note] = form.questions;
+  const oneChoice = { questionId: single.id, optionIds: [single.options[0].id] };
+  const privateNote = 'Admin only, "quoted"';
+  const answers = [
+    oneChoice, { questionId: multi.id, optionIds: multi.options.slice(0, 2).map(o => o.id) },
+    { questionId: cascade.id, optionIds: [cascade.options[2].id] }, { questionId: note.id, text: privateNote },
+  ];
+  const data = { answers, lang: 'en', dims: { device: 'mobile', os: 'iOS', browser: 'Safari' }, sessionId: randomUUID() };
+  const submissions = await Promise.all(Array.from({ length: 5 }, () => post(endpoint + '/respond', data, cookie)));
+  expect(submissions.map(res => res.status).sort()).toEqual([200, 409, 409, 409, 409]);
+  const success = await submissions.find(res => res.status === 200)!.json() as { receipt: string; results: ResultsPayload };
+  expect(success.receipt).toMatch(/^[a-f0-9-]{36}$/);
+  expect(success.results.questions[3]).toMatchObject({ answerCount: 1 });
+  expect(success.results.questions[3]).not.toHaveProperty('texts');
+  for (const duplicate of submissions.filter(res => res.status === 409)) {
+    expect(await duplicate.json()).toMatchObject({ error: 'already_responded', receipt: success.receipt });
+  }
+  await post('/api/t', { type: 'respond', poll_id: id }, cookie);
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM events WHERE poll_id=? AND type='respond'").bind(id).first('n')).toBe(1);
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM answers WHERE response_id=?').bind(success.receipt).first('n')).toBe(5);
+  const returned = await pollPage('/p/' + id + '/results?lang=zh', { cookie });
+  expect(returned).toMatchObject({ receipt: success.receipt, results: { total: 1 }, locale: 'zh' });
+  expect((await fetchPage(endpoint + '/results?lang=en')).status).toBe(403);
+
+  expect((await post(endpoint + '/respond', {
+    answers: [oneChoice, { questionId: multi.id, optionIds: [multi.options[0].id] },
+      { questionId: cascade.id, optionIds: [cascade.options[3].id] }],
+    lang: 'zh', dims: { device: 'desktop' },
+  }, visitor())).status).toBe(200);
+  expect((await post(endpoint + '/respond', { answers: [oneChoice], lang: 'en', dims: { device: 'mobile' } }, visitor())).status).toBe(200);
+  const resultResponse = await fetchPage(endpoint + '/results?lang=en', { headers: { cookie } });
+  expect(resultResponse.headers.get('cache-control')).toContain('no-store');
+  const results = await resultResponse.json() as ResultsPayload;
+  expect(results).toMatchObject({ total: 3, breakdown: { device: { mobile: 2, desktop: 1 }, lang: { zh: 1, en: 2 } } });
+  expect(results.questions[1]).toMatchObject({ title: 'Preferences', answerCount: 2, options: [
+    { label: 'Alpha', count: 2, percent: 100 }, { label: '乙', count: 1, percent: 50 }, { label: 'Gamma', count: 0, percent: 0 },
+  ] });
+  expect(results.questions[2]).toMatchObject({ answerCount: 2, options: [
+    { label: 'Asia', count: 1, percent: 50, children: [{ label: 'East Asia', count: 1, children: [{ label: 'Shanghai', count: 1 }] }] },
+    { label: 'Europe', count: 1, percent: 50 },
+  ] });
+  expect(results.questions[3]).toMatchObject({ answerCount: 1 });
+  expect(results.questions[3]).not.toHaveProperty('texts');
+  const posterPath = '/p/' + id + '/share?poster=results&lang=en';
+  const poster = await (await fetchPage(posterPath, { headers: { cookie } })).text();
+  const config = JSON.parse(poster.match(/id="share-data"[^>]*>([^<]*)<\/script>/)![1]);
+  expect(config.report.questions[1]).toMatchObject({ answerCount: 2, options: [
+    { percent: 100 }, { percent: 50 }, { percent: 0 },
+  ] });
+  expect(poster).not.toContain(privateNote);
+  const invitation = await (await fetchPage(posterPath)).text();
+  expect(invitation).toContain('"report":null');
+  expect(invitation).not.toContain('id="poster-question"');
+
+  const telemetry = await post('/api/t', {
+    type: 'pageview', poll_id: id, path: '/p/' + id, referrer: origin + '/ref?tracking=private',
+    extra: { source: 'release', campaign: 'invalid value', other: 'discarded' }, session_id: randomUUID(),
+  }, cookie);
+  expect(telemetry.status).toBe(204);
+  expect(await db.prepare("SELECT referrer,extra FROM events WHERE poll_id=? AND type='pageview'").bind(id).first())
+    .toEqual({ referrer: 'voxpop.test', extra: '{"source":"release"}' });
+  const analysis = await getCrossAnalysis(db, (await getPoll(db, id))!, 'en');
+  expect(analysis.extraDist).toEqual({ source: { release: 1 } });
+  expect(analysis.cross.find(q => q.id === multi.id)?.rows[0]).toMatchObject({ label: 'Alpha', counts: { mobile: 1, desktop: 1 } });
+  expect(analysis.crossLang.find(q => q.id === multi.id)?.rows[0]).toMatchObject({ counts: { en: 1, zh: 1 } });
+  const exportPath = '/admin/polls/' + id + '/export';
+  expect((await fetchPage(exportPath)).status).toBe(401);
+  expect((await fetchPage(exportPath + '?format=csv')).status).toBe(401);
+  const exported = await (await fetchPage(exportPath, asAdmin())).json() as { answers: unknown[]; responses: unknown[] };
+  expect(exported.responses).toHaveLength(3);
+  expect(exported.answers).toContainEqual(expect.objectContaining({ text_value: privateNote }));
+  const csv = await fetchPage(exportPath + '?format=csv', asAdmin());
+  expect(csv.headers.get('content-type')).toContain('text/csv');
+  expect(await csv.text()).toContain('"Admin only, ""quoted"""');
+  const adminReport = await fetchPage('/admin/p/' + id + '?tab=results&lang=en', asAdmin());
+  expect(adminReport.status).toBe(200);
+  expect(await adminReport.text()).toContain('Admin only, &quot;quoted&quot;');
+  const audience = await fetchPage('/admin/p/' + id + '?tab=audience&lang=en', asAdmin());
+  expect(audience.status).toBe(200);
+  expect(await audience.text()).toContain('release');
+});
+
+it('keeps language variants distinct in shared results and honors participant language switches', async () => {
+  const id = await createAdminPoll({ resultPolicy: 'always' });
+  const resultPath = '/api/polls/' + id + '/results';
+  const resultTitle = async (path: string, headers: Record<string, string> = {}) => {
+    const res = await fetchPage(path, { headers });
+    expect(res.status).toBe(200);
+    const payload = await res.json() as ResultsPayload;
+    return { headers: res.headers, title: payload.questions[0].title };
+  };
+  const en = await resultTitle(resultPath + '?lang=en', { cookie: 'vp_lang=zh' });
+  expect(en.title).toBe('Entry');
+  expect(en.headers.get('cache-control')).toContain('public');
+  await expect.poll(async () => (await resultTitle(resultPath + '?lang=en')).headers.get('x-cache')).toBe('HIT');
+  expect((await resultTitle(resultPath + '?lang=zh')).title).toBe('入口');
+  const cookie = await resultTitle(resultPath, { cookie: 'vp_lang=en', 'accept-language': 'zh-CN' });
+  expect(cookie.title).toBe('Entry');
+  expect(cookie.headers.get('cache-control')).toContain('no-store');
+  expect(cookie.headers.get('vary')).toMatch(/cookie/i);
+  const preferred = await resultTitle(resultPath, { 'accept-language': 'zh-CN, zh;q=0.9, en;q=0.5' });
+  expect(preferred.title).toBe('入口');
+  expect((await resultTitle(resultPath, { 'accept-language': 'en-US,zh-CN;q=0.5' })).title).toBe('Entry');
+  const switched = await fetchPage('/p/' + id + '?lang=en', { headers: { cookie: 'vp_lang=zh' } });
+  expect(switched.headers.getSetCookie().some(c => c.startsWith('vp_lang=en;'))).toBe(true);
+  expect((await pollPage('/embed/' + id, { cookie: 'vp_lang=en' })).locale).toBe('en');
+  expect((await pollPage('/p/' + id + '/results?lang=zh', { cookie: 'vp_lang=en' })).locale).toBe('zh');
+});
+
+it('enforces after-close visibility before closing and again after reopening a cached poll', async () => {
+  const id = await createAdminPoll({ resultPolicy: 'after_close' });
+  const resultPath = '/api/polls/' + id + '/results?lang=en';
+  const cookie = visitor();
+  const form = await pollPage('/p/' + id, { cookie });
+  const payload = { answers: [{ questionId: form.questions[0].id, optionIds: [form.questions[0].options[0].id] }] };
+  const submit = await post('/api/polls/' + id + '/respond', payload, cookie);
+  expect(await submit.json()).toMatchObject({ ok: true, results: null });
+  expect((await fetchPage(resultPath, { headers: { cookie } })).status).toBe(403);
+  const close = await fetchPage('/admin/polls/' + id + '/close', { method: 'POST', ...asAdmin() });
+  expect([302, 303]).toContain(close.status);
+  const closed = await fetchPage(resultPath);
+  expect(await closed.json()).toMatchObject({ total: 1 });
+  expect((await post('/api/polls/' + id + '/respond', payload, visitor())).status).toBe(403);
+  const reopen = await fetchPage('/admin/polls/' + id + '/open', {
+    method: 'POST', headers: { cookie: adminCookie, 'content-type': 'application/x-www-form-urlencoded' }, body: '',
+  });
+  expect([302, 303]).toContain(reopen.status);
+  expect((await fetchPage(resultPath)).status).toBe(403);
+  await db.prepare("UPDATE polls SET close_at=unixepoch()-1 WHERE id=?").bind(id).run();
+  expect((await fetchPage(resultPath)).status).toBe(200);
+});
+
+it('keeps public polls link-only, retries a draft once, and caps simultaneous public creations', async () => {
+  const path = '/api/public/polls';
+  const shared = pollBody({ apps: 'beecount', channels: 'ipa', visibility: 'listed', extraKeys: 'source', requestId: randomUUID() });
+  const [one, retry] = await Promise.all([post(path, shared), post(path, shared)]);
+  expect(one.status).toBe(200);
+  expect(retry.status).toBe(200);
+  const published = await one.json() as { id: string };
+  expect(await retry.json()).toMatchObject({ id: published.id });
+  expect(await db.prepare('SELECT apps,channels,visibility,extra_keys,dedup_mode FROM polls WHERE id=?').bind(published.id).first())
+    .toEqual({ apps: '', channels: '', visibility: 'unlisted', extra_keys: '', dedup_mode: 'device' });
+  const burst = await Promise.all(Array.from({ length: 6 }, () => post(path, { ...shared, requestId: randomUUID() })));
+  expect(burst.filter(r => r.status === 200)).toHaveLength(4);
+  const blocked = burst.filter(r => r.status === 429);
+  expect(blocked).toHaveLength(2);
+  for (const res of blocked) expect(await res.json()).toEqual({ error: 'daily_limit' });
+  expect(await (await post(path, shared)).json()).toMatchObject({ id: published.id });
+
+  const targeted = await createAdminPoll({ apps: 'beecount', channels: 'ipa', visibility: 'unlisted' });
+  const feed = async (app: string, channel: string) => {
+    const res = await fetchPage('/api/app/polls?lang=en&app=' + app + '&channel=' + channel);
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    return (await res.json() as { polls: { id: string; url: string; title: string }[] }).polls;
+  };
+  const included = await feed('beecount', 'ipa');
+  expect(included.map(p => p.id)).not.toContain(published.id);
+  const entry = included.find(p => p.id === targeted);
+  expect(entry?.title).toBe('Product survey');
+  expect(new URL(entry!.url).searchParams.get('lang')).toBe('en');
+  expect((await feed('beecount', 'apk')).map(p => p.id)).not.toContain(targeted);
+  expect((await feed('panwatch', 'ipa')).map(p => p.id)).not.toContain(targeted);
+  const dashboard = await fetchPage('/admin?lang=en&app=beecount&channel=ipa', asAdmin());
+  expect(dashboard.status).toBe(200);
+  expect(await dashboard.text()).toContain('/admin/p/' + targeted);
+  const preview = await fetchPage('/admin/p/' + targeted + '?tab=distribution&lang=en&app=beecount&channel=ipa', asAdmin());
+  expect(await preview.text()).toContain('data-match="true"');
+  for (const legacy of ['/p/' + published.id, '/embed/' + published.id]) {
+    const page = await pollPage(legacy);
+    expect(page.questions).toHaveLength(questions.length);
+  }
+});
+
+it('combines archived history, unprocessed days and live pageviews without counting overlapping rows twice', async () => {
+  const id = await createAdminPoll();
+  const day = 86400;
+  const today = Math.floor(Date.now() / 1000 / day) * day;
+  const date = (offset: number) => new Date((today + offset * day) * 1000).toISOString().slice(0, 10);
+  const archive = (offset: number, pv: number, country = '') => db.prepare(
+    "INSERT INTO event_daily(day,poll_id,type,country,pv) VALUES (?,?,'pageview',?,?)"
+  ).bind(date(offset), id, country, pv);
+  const raw = (offset: number) => db.prepare("INSERT INTO events(type,poll_id,ts) VALUES ('pageview',?,?)").bind(id, today + offset * day + 1);
+  await db.batch([
+    archive(-200, 12), archive(-2, 4, 'CN'), archive(-2, 3, 'US'), archive(0, 99),
+    raw(-200), raw(-2), raw(-1), raw(-1), raw(0), raw(0), raw(0),
+  ]);
+  const checkCounts = async () => {
+    expect(await getPollPageviews(db, id)).toBe(24);
+    expect((await getDailySeries(db, id, 4)).map(point => point.pageviews)).toEqual([0, 7, 2, 3]);
+  };
+  await checkCounts();
+  await db.prepare('DELETE FROM event_daily WHERE poll_id=? AND day=?').bind(id, date(0)).run();
+  for (let n = 0; n < 2; n++) {
+    const rollup = await fetchPage('/admin/cron/run', { method: 'POST', ...asAdmin() });
+    expect(await rollup.json()).toMatchObject({ ok: true });
+    await checkCounts();
+  }
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM events WHERE poll_id=? AND ts<?").bind(id, today - 180 * day).first('n')).toBe(0);
+});
+it('requires configured verification for publishing and responding, and keeps failed attempts out of D1', async () => {
+  const verified = new Miniflare({
+    modules: true, script: workerCode, compatibilityDate: '2025-10-01', cf: false, d1Databases: ['DB'],
+    bindings: { SERVER_SALT: 'test-only', TURNSTILE_SITE_KEY: 'local-site', TURNSTILE_SECRET_KEY: 'local-secret' },
+    outboundService: async req => {
+      expect(req.url).toEqual('https://challenges.cloudflare.com/turnstile/v0/siteverify');
+      const body = await req.formData();
+      return Response.json({ success: body.get('secret') === 'local-secret' && body.get('response') === 'pass' });
+    },
+  });
+  const cookie = visitor();
+  const submit = (path: string, body: unknown) => verified.dispatchFetch(origin + path, {
+    method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body),
+  });
+  try {
+    const database = await verified.getD1Database('DB');
+    await migrate(database);
+    const html = await (await verified.dispatchFetch(origin + '/new?lang=en')).text();
+    expect(html).toContain('api.js?render=explicit');
+    const draft = { title: '验证', questions: [{ type: 'text', title: '留言' }] };
+    for (const token of ['', 'expired']) {
+      const res = await submit('/api/public/polls', { ...draft, turnstileToken: token });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'captcha_failed' });
+    }
+    const created = await submit('/api/public/polls', { ...draft, turnstileToken: 'pass' });
+    expect(created.status).toBe(200);
+    const { id } = await created.json() as { id: string };
+    const questionId = await database.prepare('SELECT id FROM questions WHERE poll_id=?').bind(id).first('id');
+    const answers = [{ questionId, text: 'test' }];
+    const path = '/api/polls/' + id + '/respond';
+    expect((await submit(path, { answers, turnstileToken: 'expired' })).status).toBe(400);
+    expect(await database.prepare('SELECT COUNT(*) FROM responses').first('COUNT(*)')).toBe(0);
+    expect((await submit(path, { answers, turnstileToken: 'pass' })).status).toBe(200);
+    expect(await database.prepare("SELECT COUNT(*) FROM events WHERE type='respond'").first('COUNT(*)')).toBe(1);
+  } finally {
+    await verified.dispose();
+  }
+});

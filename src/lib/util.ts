@@ -40,10 +40,30 @@ export function nowSec(): number {
   return Math.floor(Date.now() / 1000);
 }
 
+// The date inputs support four-digit ISO calendar years.
+export const MAX_DATE_SECONDS = 253402300799;
+
+/** Retried publish requests from the same creator address the same poll. */
+export async function creationId(salt: string, scope: string, key: unknown) {
+  if (typeof key !== 'string' || !/^[0-9a-f-]{36}$/i.test(key)) return undefined;
+  return (await hmacHex(salt, 'create|' + scope + '|' + key)).slice(0, 16);
+}
+
 /** 自定义维度值清洗：字母数字与-_，最长 24 */
 const DIM_RE = /^[A-Za-z0-9_-]{1,24}$/;
 export function cleanDim(v: unknown): string {
   return typeof v === 'string' && DIM_RE.test(v) ? v : '';
+}
+
+/** Only short, non-personal categories belong in analytics or source reports. */
+export function isMetricKey(key: string): boolean {
+  return /^[a-z0-9_]{1,32}$/.test(key) &&
+    !/email|phone|password|token|secret|identity|user.?id|^ip$|^ua$|^(__proto__|constructor|prototype)$/i.test(key);
+}
+
+export function isMetricValue(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9_.-]{0,31}$/i.test(value) &&
+    !/^(?:\d{1,3}\.){3}\d{1,3}$|^\d{7,}$/.test(value);
 }
 
 export function clampInt(v: unknown, min: number, max: number, dflt: number): number {
@@ -66,9 +86,12 @@ export function parseOptionLines(text: string): ParsedOption[] {
     });
 }
 
-export function fmtDate(sec: number | null): string {
-  if (!sec) return '-';
+export function fmtDate(sec: number | null, locale?: string, short = false): string {
+  if (!sec || !Number.isSafeInteger(sec) || Math.abs(sec) > MAX_DATE_SECONDS) return '-';
   const d = new Date(sec * 1000);
+  if (locale) return new Intl.DateTimeFormat(locale === 'en' ? 'en-US' : 'zh-CN', {
+    year: short ? undefined : 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC',
+  }).format(d);
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }

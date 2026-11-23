@@ -1,7 +1,7 @@
 import type {
   AnswerInput, Env, OptionRow, PollInput, PollRow, QuestionRow, RespondDims,
 } from '../types';
-import { genId, nowSec, utcDayStartSec } from './util';
+import { genId, isMetricKey, isMetricValue, nowSec, utcDayStartSec } from './util';
 
 export async function getPoll(db: D1Database, id: string): Promise<PollRow | null> {
   const row = await db.prepare('SELECT * FROM polls WHERE id = ?').bind(id).first<PollRow>();
@@ -9,22 +9,43 @@ export async function getPoll(db: D1Database, id: string): Promise<PollRow | nul
 }
 
 /** 状态为 open 且未到截止时间且已收录的问卷（首页列表用） */
-export async function listOpenPolls(db: D1Database): Promise<(PollRow & { response_count: number })[]> {
+export async function listOpenPolls(db: D1Database) {
   const { results } = await db.prepare(
-    `SELECT p.*, (SELECT COUNT(*) FROM responses r WHERE r.poll_id = p.id) AS response_count
+    `SELECT p.*, (SELECT COUNT(*) FROM responses r WHERE r.poll_id = p.id) AS response_count,
+        (SELECT COUNT(*) FROM questions q WHERE q.poll_id = p.id) AS question_count
      FROM polls p
      WHERE p.status = 'open' AND p.visibility = 'listed' AND (p.close_at IS NULL OR p.close_at > ?)
      ORDER BY p.created_at DESC LIMIT 50`
-  ).bind(nowSec()).all();
-  return (results ?? []) as unknown as (PollRow & { response_count: number })[];
+  ).bind(nowSec()).all<PollRow & { response_count: number; question_count: number }>();
+  return results;
 }
 
-export async function adminListPolls(db: D1Database): Promise<(PollRow & { response_count: number })[]> {
+export interface PollFilters { search: string; status: string; visibility: string; app: string; channel: string; page: number }
+export async function adminListPolls(db: D1Database, f: PollFilters) {
+  const clauses: string[] = [];
+  const args: (string | number)[] = [];
+  if (f.search) {
+    clauses.push("(instr(lower(p.title),lower(?)) OR instr(lower(p.title_en),lower(?)) OR p.id=?)");
+    args.push(f.search, f.search, f.search);
+  }
+  if (f.status === 'open' || f.status === 'expired') {
+    clauses.push("p.status='open'", f.status === 'open' ? '(p.close_at IS NULL OR p.close_at>?)' : 'p.close_at<=?');
+    args.push(nowSec());
+  } else if (f.status === 'closed') clauses.push("p.status='closed'");
+  if (['listed','unlisted'].includes(f.visibility)) { clauses.push('p.visibility=?'); args.push(f.visibility); }
+  for (const [column, value] of [['apps', f.app], ['channels', f.channel]]) {
+    if (value) { clauses.push(`instr(','||p.${column}||',', ','||?||',')>0`); args.push(value); }
+  }
+  const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
+  const count = await db.prepare('SELECT COUNT(*) AS n FROM polls p' + where).bind(...args).first<number>('n') ?? 0;
+  const pageSize = 15;
+  const pages = Math.max(1, Math.ceil(count / pageSize));
+  const page = Math.min(f.page, pages);
   const { results } = await db.prepare(
     `SELECT p.*, (SELECT COUNT(*) FROM responses r WHERE r.poll_id = p.id) AS response_count
-     FROM polls p ORDER BY p.created_at DESC LIMIT 200`
-  ).all();
-  return (results ?? []) as unknown as (PollRow & { response_count: number })[];
+     FROM polls p ${where} ORDER BY p.created_at DESC, p.id LIMIT ? OFFSET ?`
+  ).bind(...args, pageSize, (page - 1) * pageSize).all<PollRow & { response_count: number }>();
+  return { polls: results, count, page, pages };
 }
 
 export async function getQuestions(db: D1Database, pollId: string): Promise<QuestionRow[]> {
@@ -52,15 +73,17 @@ export async function getOptionsByQuestionIds(
 }
 
 export async function hasResponded(db: D1Database, pollId: string, voterHash: string): Promise<boolean> {
-  const row = await db.prepare(
+  return (await getReceipt(db, pollId, voterHash)) !== null;
+}
+
+export async function getReceipt(db: D1Database, pollId: string, voterHash: string): Promise<string | null> {
+  return db.prepare(
     'SELECT id FROM responses WHERE poll_id = ? AND voter_hash = ? LIMIT 1'
-  ).bind(pollId, voterHash).first();
-  return row != null;
+  ).bind(pollId, voterHash).first<string>('id');
 }
 
 /** 创建问卷：poll + questions + options 一个事务写入，返回问卷 ID */
-export async function createPoll(db: D1Database, input: PollInput): Promise<string> {
-  const pollId = genId();
+export async function createPoll(db: D1Database, input: PollInput, pollId = genId()): Promise<string> {
   const ts = nowSec();
   const stmts: D1PreparedStatement[] = [];
   stmts.push(db.prepare(
@@ -103,22 +126,6 @@ export async function setPollVisibility(db: D1Database, id: string, visibility: 
   await db.prepare('UPDATE polls SET visibility = ? WHERE id = ?').bind(visibility, id).run();
 }
 
-export async function setPollAccent(db: D1Database, id: string, accent: string): Promise<void> {
-  await db.prepare('UPDATE polls SET accent = ? WHERE id = ?').bind(accent, id).run();
-}
-
-export async function setPollChannels(db: D1Database, id: string, channels: string): Promise<void> {
-  await db.prepare('UPDATE polls SET channels = ? WHERE id = ?').bind(channels, id).run();
-}
-
-export async function setPollApps(db: D1Database, id: string, apps: string): Promise<void> {
-  await db.prepare('UPDATE polls SET apps = ? WHERE id = ?').bind(apps, id).run();
-}
-
-export async function setPollTitleEn(db: D1Database, id: string, titleEn: string): Promise<void> {
-  await db.prepare('UPDATE polls SET title_en = ? WHERE id = ?').bind(titleEn, id).run();
-}
-
 /* ---------- 标签注册表（应用 / 渠道的 slug + 显示名，后台维护） ---------- */
 
 export interface RegistryEntry { slug: string; name: string }
@@ -137,16 +144,12 @@ export async function addRegistry(db: D1Database, kind: 'app' | 'channel', slug:
 }
 
 export async function deleteRegistry(db: D1Database, kind: 'app' | 'channel', slug: string): Promise<void> {
-  await db.prepare('DELETE FROM registry WHERE kind = ? AND slug = ?').bind(kind, slug).run();
-}
-
-/** slug → 显示名（找不到时回退 slug 本身） */
-export async function registryNameMaps(db: D1Database): Promise<{ apps: Map<string, string>; channels: Map<string, string> }> {
-  const [apps, channels] = await Promise.all([listRegistry(db, 'app'), listRegistry(db, 'channel')]);
-  return {
-    apps: new Map(apps.map((a) => [a.slug, a.name])),
-    channels: new Map(channels.map((ch) => [ch.slug, ch.name])),
-  };
+  const column = kind === 'app' ? 'apps' : 'channels';
+  const result = await db.prepare(`DELETE FROM registry WHERE kind=? AND slug=? AND NOT EXISTS
+    (SELECT 1 FROM polls WHERE instr(','||${column}||',',','||?||',')>0)`).bind(kind,slug,slug).run();
+  if (!result.meta.changes && await db.prepare('SELECT 1 FROM registry WHERE kind=? AND slug=?').bind(kind, slug).first()) {
+    throw new Error('tag_in_use');
+  }
 }
 
 /** 自助建票限流：某创建者指纹当天已创建的问卷数 */
@@ -181,6 +184,8 @@ export interface AppFeedPoll {
   id: string;
   title: string;
   description: string;
+  title_en: string;
+  description_en: string;
   close_at: number | null;
   accent: string;
 }
@@ -190,17 +195,18 @@ export interface AppFeedPoll {
  * 应用与渠道双维匹配（空标签 = 通配）；已收录问卷始终可见，
  * 未收录问卷必须显式定向了应用或渠道（App 专属问卷）。
  */
-export async function listForAppFeed(db: D1Database, app: string, channel: string, limit = 10, offset = 0): Promise<AppFeedPoll[]> {
+export async function listForAppFeed(db: D1Database, app: string, channel: string, limit = 10, offset = 0, onlyId?: string): Promise<AppFeedPoll[]> {
   const { results } = await db.prepare(
-    `SELECT p.id, p.title, p.description, p.close_at, p.accent
+    `SELECT p.id, p.title, p.title_en, p.description, p.description_en, p.close_at, p.accent
      FROM polls p
      WHERE p.status = 'open'
        AND (p.close_at IS NULL OR p.close_at > ?)
        AND (p.apps = '' OR instr(',' || p.apps || ',', ',' || ? || ',') > 0)
        AND (p.channels = '' OR instr(',' || p.channels || ',', ',' || ? || ',') > 0)
        AND (p.visibility = 'listed' OR p.channels != '' OR p.apps != '')
+       ${onlyId ? 'AND p.id=?' : ''}
      ORDER BY p.created_at DESC LIMIT ? OFFSET ?`
-  ).bind(nowSec(), app, channel, limit, offset).all();
+  ).bind(nowSec(), app, channel, ...(onlyId ? [onlyId] : []), limit, offset).all();
   return (results ?? []) as unknown as AppFeedPoll[];
 }
 
@@ -209,39 +215,32 @@ export interface CrossQuestion { id: string; title: string; rows: CrossRow[] }
 export interface CrossAnalysis { cross: CrossQuestion[]; crossLang: CrossQuestion[]; extraDist: Record<string, Record<string, number>> }
 
 /** 交叉分析：选项 × 设备 / 选项 × 语言 + 自定义维度（extra JSON）分布 */
-export async function getCrossAnalysis(db: D1Database, poll: PollRow, locale = 'zh'): Promise<CrossAnalysis> {
+export async function getCrossAnalysis(db: D1Database, poll: PollRow, locale = 'zh', dimension?: 'device' | 'lang'): Promise<CrossAnalysis> {
   const questions = await getQuestions(db, poll.id);
   const optionsMap = await getOptionsByQuestionIds(db, questions.map((q) => q.id));
   const choice = questions.filter((q) => q.type !== 'text');
+  const axes = (['device','lang'] as const).filter(axis => !dimension || axis === dimension);
+  const columns = axes.map(axis => 'r.' + axis).join(', ');
   const { results } = await db.prepare(
-    `SELECT a.question_id AS qid, a.option_id AS oid, r.device AS device, COUNT(*) AS c
-     FROM answers a JOIN responses r ON r.id = a.response_id
-     WHERE r.poll_id = ? AND a.option_id IS NOT NULL
-     GROUP BY a.question_id, a.option_id, r.device`
-  ).bind(poll.id).all();
-  const perQ = new Map<string, Map<string, Map<string, number>>>();
-  for (const row of (results ?? []) as unknown as { qid: string; oid: string; device: string; c: number }[]) {
-    const qm = perQ.get(row.qid) ?? new Map();
-    const dm = qm.get(row.oid) ?? new Map();
-    const key = row.device || 'unknown';
-    dm.set(key, (dm.get(key) ?? 0) + row.c);
-    qm.set(row.oid, dm);
-    perQ.set(row.qid, qm);
-  }
-  const perQLang = new Map<string, Map<string, Map<string, number>>>();
-  const { results: langRows } = await db.prepare(
-    `SELECT a.question_id AS qid, a.option_id AS oid, r.lang AS lang, COUNT(*) AS c
-     FROM answers a JOIN responses r ON r.id = a.response_id
-     WHERE r.poll_id = ? AND a.option_id IS NOT NULL
-     GROUP BY a.question_id, a.option_id, r.lang`
-  ).bind(poll.id).all();
-  for (const row of (langRows ?? []) as unknown as { qid: string; oid: string; lang: string; c: number }[]) {
-    const qm = perQLang.get(row.qid) ?? new Map();
-    const lm = qm.get(row.oid) ?? new Map();
-    const key = row.lang || 'unknown';
-    lm.set(key, (lm.get(key) ?? 0) + row.c);
-    qm.set(row.oid, lm);
-    perQLang.set(row.qid, qm);
+    `SELECT a.question_id AS qid, a.option_id AS oid, ${columns}, COUNT(*) AS n
+     FROM answers a JOIN responses r ON r.id=a.response_id
+     WHERE r.poll_id=? AND a.option_id IS NOT NULL
+     GROUP BY a.question_id, a.option_id, ${columns}`
+  ).bind(poll.id).all<{ qid: string; oid: string; device: string; lang: string; n: number }>();
+  type Counts = Map<string, Map<string, Map<string, number>>>;
+  const perQ: Counts = new Map();
+  const perQLang: Counts = new Map();
+  for (const row of results) {
+    const { qid, oid, n } = row;
+    for (const axis of axes) {
+      const byQuestion = axis === 'device' ? perQ : perQLang;
+      const byOption = byQuestion.get(qid) ?? new Map();
+      const counts = byOption.get(oid) ?? new Map();
+      const key = row[axis] || 'unknown';
+      counts.set(key, (counts.get(key) ?? 0) + n);
+      byOption.set(oid, counts);
+      byQuestion.set(qid, byOption);
+    }
   }
   const crossRows = (qm: Map<string, Map<string, Map<string, number>>>) => choice.map((q) => {
     const opts = optionsMap.get(q.id) ?? [];
@@ -258,75 +257,61 @@ export async function getCrossAnalysis(db: D1Database, poll: PollRow, locale = '
     }).filter((r) => r.total > 0);
     return { id: q.id, title: pick(locale, q.title, q.title_en), rows };
   }).filter((x) => x.rows.length);
-  const cross = crossRows(perQ);
-  const crossLang = crossRows(perQLang);
+  const cross = dimension === 'lang' ? [] : crossRows(perQ);
+  const crossLang = dimension === 'device' ? [] : crossRows(perQLang);
 
-  const extraDist: Record<string, Record<string, number>> = {};
-  const { results: extraRows } = await db.prepare(
-    `SELECT extra, COUNT(*) AS c FROM events WHERE poll_id = ? AND extra != '{}' GROUP BY extra LIMIT 500`
-  ).bind(poll.id).all();
-  for (const row of (extraRows ?? []) as unknown as { extra: string; c: number }[]) {
-    try {
-      const obj = JSON.parse(row.extra) as Record<string, string>;
-      for (const [k, v] of Object.entries(obj)) {
-        extraDist[k] = extraDist[k] ?? {};
-        extraDist[k][v] = (extraDist[k][v] ?? 0) + row.c;
-      }
-    } catch {
-      // 跳过非法 JSON
+  const extraDist: CrossAnalysis['extraDist'] = Object.create(null);
+  const keys = poll.extra_keys.split(',').filter(isMetricKey);
+  if (keys.length) {
+    const { results: sources } = await db.prepare(
+      `SELECT item.key AS key, item.value AS value, COUNT(*) AS n
+       FROM events e, json_each(CASE WHEN json_valid(e.extra) THEN e.extra ELSE '{}' END) item
+       WHERE e.poll_id=? AND e.type='pageview' AND e.extra!='{}' AND item.type='text'
+         AND item.key IN (${keys.map(() => '?').join(',')}) AND length(item.value) BETWEEN 1 AND 32
+       GROUP BY item.key, item.value ORDER BY item.key, n DESC, item.value`
+    ).bind(poll.id, ...keys).all<{key: string; value: string; n: number}>();
+    for (const {key, value, n} of sources) {
+      if (!isMetricValue(value)) continue;
+      const values = extraDist[key] ??= Object.create(null);
+      values[value] = n;
     }
   }
   return { cross, crossLang, extraDist };
 }
 
 /** CSV 导出：答卷长表（一行一答案），UTF-8 BOM 便于 Excel 直接打开 */
-export async function exportPollCsv(db: D1Database, pollId: string): Promise<string | null> {
+export async function exportPollCsv(db: D1Database, pollId: string, locale = 'zh'): Promise<string | null> {
   const poll = await getPoll(db, pollId);
   if (!poll) return null;
   const questions = await getQuestions(db, pollId);
   const optionsMap = await getOptionsByQuestionIds(db, questions.map((q) => q.id));
   const labelOf = new Map<string, string>();
-  for (const list of optionsMap.values()) for (const o of list) labelOf.set(o.id, o.label);
-  const qTitle = new Map(questions.map((q) => [q.id, q.title]));
-  const { results: responses } = await db.prepare(
-    'SELECT * FROM responses WHERE poll_id = ? ORDER BY created_at'
-  ).bind(pollId).all();
-  const { results: answers } = await db.prepare(
-    `SELECT a.*, r.created_at AS r_ts, r.country, r.device, r.browser, r.os
-     FROM answers a JOIN responses r ON r.id = a.response_id WHERE r.poll_id = ? ORDER BY a.id`
-  ).bind(pollId).all();
-  const byResponse = new Map<string, Record<string, unknown>[]>();
-  for (const a of answers as unknown as Record<string, unknown>[]) {
-    const list = byResponse.get(String(a.response_id)) ?? [];
-    list.push(a);
-    byResponse.set(String(a.response_id), list);
-  }
-  const esc2 = (v: unknown) => {
-    const s2 = v == null ? '' : String(v);
-    return /[",\n]/.test(s2) ? '"' + s2.replace(/"/g, '""') + '"' : s2;
+  for (const list of optionsMap.values()) for (const o of list) labelOf.set(o.id, pick(locale, o.label, o.label_en));
+  const qTitle = new Map(questions.map((q) => [q.id, pick(locale, q.title, q.title_en)]));
+  const { results: rows } = await db.prepare(
+    `SELECT r.id, r.created_at, r.lang, r.country, r.device, r.browser, r.os,
+            a.question_id, a.option_id, a.text_value
+     FROM responses r LEFT JOIN answers a ON a.response_id=r.id
+     WHERE r.poll_id=? ORDER BY r.created_at, r.id, a.id`
+  ).bind(pollId).all<{id: string; created_at: number; lang: string; country: string; device: string;
+    browser: string; os: string; question_id: string | null; option_id: string | null; text_value: string | null}>();
+  const cell = (value: string) => {
+    const safe = /^(?:[\t\r\n]|\s*[=+@-])/.test(value) ? "'" + value : value;
+    return /[",\r\n]/.test(safe) ? '"' + safe.replaceAll('"', '""') + '"' : safe;
   };
-  const header = 'response_id,submitted_at,lang,country,device,browser,os,question,answer';
-  const lines: string[] = [header];
-  for (const r of (responses ?? []) as unknown as Record<string, unknown>[]) {
-    const list = byResponse.get(String(r.id)) ?? [];
-    if (list.length === 0) {
-      lines.push([r.id, new Date(Number(r.created_at) * 1000).toISOString(), r.lang, r.country, r.device, r.browser, r.os, '(no answers)', ''].map(esc2).join(','));
-    }
-    for (const a of list) {
-      const qid = String(a.question_id);
-      const answer = a.option_id != null ? (labelOf.get(String(a.option_id)) ?? String(a.option_id)) : String(a.text_value ?? '');
-      lines.push([
-        r.id, new Date(Number(r.created_at) * 1000).toISOString(),
-        r.lang, r.country, r.device, r.browser, r.os,
-        qTitle.get(qid) ?? qid, answer,
-      ].map(esc2).join(','));
-    }
+  const lines = ['response_id,submitted_at,lang,country,device,browser,os,question,answer'];
+  for (const r of rows) {
+    const title = r.question_id ? qTitle.get(r.question_id) ?? r.question_id : '(no answers)';
+    const answer = r.option_id ? labelOf.get(r.option_id) ?? r.option_id : r.text_value ?? '';
+    lines.push([r.id, new Date(r.created_at * 1000).toISOString(), r.lang, r.country,
+      r.device, r.browser, r.os, title, answer].map(cell).join(','));
   }
-  return '﻿' + lines.join('\r\n');
+  return '\uFEFF' + lines.join('\r\n');
 }
 
 export async function deletePoll(db: D1Database, id: string): Promise<void> {
-  await db.prepare('DELETE FROM polls WHERE id = ?').bind(id).run();
+  await db.batch(['events','event_daily','polls'].map(table =>
+    db.prepare(`DELETE FROM ${table} WHERE ${table === 'polls' ? 'id' : 'poll_id'}=?`).bind(id)));
 }
 
 /** 写入答卷：业务预检 + 一个事务写入答卷、答案与 respond 事件；唯一约束兜底 */
@@ -338,88 +323,71 @@ export async function respondToPoll(
   dims: RespondDims,
   answers: AnswerInput[],
   sessionId: string
-): Promise<{ ok: true } | { ok: false; reason: 'already_responded' }> {
-  const dup = await db.prepare(
-    'SELECT id FROM responses WHERE poll_id = ? AND voter_hash = ? LIMIT 1'
-  ).bind(poll.id, voterHash).first();
-  if (dup) return { ok: false, reason: 'already_responded' };
+): Promise<{ ok: true; receipt: string } | { ok: false; reason: 'already_responded' | 'poll_closed'; receipt?: string }> {
+  const previous = await getReceipt(db, poll.id, voterHash);
+  if (previous) return { ok: false, reason: 'already_responded', receipt: previous };
 
   const responseId = crypto.randomUUID();
   const ts = nowSec();
   const stmts: D1PreparedStatement[] = [];
   stmts.push(db.prepare(
     `INSERT INTO responses (id, poll_id, voter_hash, country, device, browser, os, lang, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(responseId, poll.id, voterHash, dims.country, dims.device, dims.browser, dims.os, dims.lang, ts));
+     SELECT ?, id, ?, ?, ?, ?, ?, ?, ? FROM polls
+     WHERE id=? AND status='open' AND (close_at IS NULL OR close_at>unixepoch())`
+  ).bind(responseId, voterHash, dims.country, dims.device, dims.browser, dims.os, dims.lang, ts, poll.id));
   for (const a of answers) {
     for (const oid of a.optionIds ?? []) {
       stmts.push(db.prepare(
-        'INSERT INTO answers (response_id, question_id, option_id, created_at) VALUES (?, ?, ?, ?)'
-      ).bind(responseId, a.questionId, oid, ts));
+        'INSERT INTO answers (response_id, question_id, option_id, created_at) SELECT id, ?, ?, ? FROM responses WHERE id=?'
+      ).bind(a.questionId, oid, ts, responseId));
     }
     if (a.text != null) {
       stmts.push(db.prepare(
-        'INSERT INTO answers (response_id, question_id, text_value, created_at) VALUES (?, ?, ?, ?)'
-      ).bind(responseId, a.questionId, a.text, ts));
+        'INSERT INTO answers (response_id, question_id, text_value, created_at) SELECT id, ?, ?, ? FROM responses WHERE id=?'
+      ).bind(a.questionId, a.text, ts, responseId));
     }
   }
   stmts.push(db.prepare(
-    `INSERT INTO events (type, poll_id, path, visitor_id, session_id, country, device, browser, os, ts)
-     VALUES ('respond', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(poll.id, '/p/' + poll.id, vid, sessionId, dims.country, dims.device, dims.browser, dims.os, ts));
+    `INSERT INTO events (type, poll_id, path, visitor_id, session_id, country, device, browser, os, lang, ts)
+     SELECT 'respond', poll_id, ?, ?, ?, country, device, browser, os, lang, created_at FROM responses WHERE id=?`
+  ).bind('/p/' + poll.id, vid, sessionId, responseId));
 
   try {
-    await db.batch(stmts);
+    const [insert] = await db.batch(stmts);
+    if (!insert.meta.changes) return { ok: false, reason: 'poll_closed' };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    if (/UNIQUE|CONSTRAINT/i.test(msg)) return { ok: false, reason: 'already_responded' };
+    const concurrent = await getReceipt(db, poll.id, voterHash);
+    if (concurrent) return { ok: false, reason: 'already_responded', receipt: concurrent };
     throw e;
   }
-  return { ok: true };
+  return { ok: true, receipt: responseId };
 }
 
+export interface ResultOption { id: string; label: string; count: number; percent: number; children: ResultOption[] }
+export interface ResultQuestion {
+  id: string; type: string; title: string; required: boolean; answerCount: number;
+  maxChoices?: number; options?: ResultOption[]; texts?: { text: string; ts: number }[];
+}
 export interface ResultsPayload {
   total: number;
   breakdown: Record<string, Record<string, number>>;
-  questions: unknown[];
+  questions: ResultQuestion[];
 }
 
 /** 按语言取显示文本：en 且有翻译用翻译，否则回退中文 */
-function pick(locale: string, zh: string, en: string): string {
+export function pick(locale: string, zh: string, en: string): string {
   return locale === 'en' && en ? en : zh;
 }
 
-/**
- * 结果聚合：每题各选项计数（级联聚合为树）、答卷维度构成、
- * includeText 时附带文本答案内容（仅管理端）。
- * locale 用于按语言输出题干与选项文本。
- */
-export async function buildResults(db: D1Database, poll: PollRow, includeText: boolean, locale = 'zh'): Promise<ResultsPayload> {
-  const questions = await getQuestions(db, poll.id);
-  const optionsMap = await getOptionsByQuestionIds(db, questions.map((q) => q.id));
-  const total = (await db.prepare(
-    'SELECT COUNT(*) AS n FROM responses WHERE poll_id = ?'
-  ).bind(poll.id).first<{ n: number }>())?.n ?? 0;
-
-  const counts = new Map<string, number>();
-  if (questions.length > 0) {
-    const { results } = await db.prepare(
-      `SELECT a.question_id AS qid, a.option_id AS oid, COUNT(*) AS c
-       FROM answers a JOIN responses r ON r.id = a.response_id
-       WHERE r.poll_id = ? AND a.option_id IS NOT NULL
-       GROUP BY a.question_id, a.option_id`
-    ).bind(poll.id).all();
-    for (const row of (results ?? []) as unknown as { qid: string; oid: string; c: number }[]) {
-      counts.set(`${row.qid}:${row.oid}`, row.c);
-    }
-  }
-
+async function responseDimensions(db: D1Database, pollId: string) {
   const breakdown: Record<string, Record<string, number>> = { device: {}, browser: {}, os: {}, country: {}, lang: {} };
   const { results: dimRows } = await db.prepare(
     `SELECT device, browser, os, country, lang, COUNT(*) AS c
      FROM responses WHERE poll_id = ? GROUP BY device, browser, os, country, lang`
-  ).bind(poll.id).all();
+  ).bind(pollId).all();
+  let total = 0;
   for (const row of (dimRows ?? []) as unknown as Record<string, string | number>[]) {
+    total += Number(row.c);
     for (const key of ['device', 'browser', 'os', 'country', 'lang'] as const) {
       const v = String(row[key] || 'unknown');
       breakdown[key][v] = (breakdown[key][v] ?? 0) + Number(row.c);
@@ -431,21 +399,57 @@ export async function buildResults(db: D1Database, poll: PollRow, includeText: b
     );
   }
 
-  const questionsOut: unknown[] = [];
+  return { total, breakdown };
+}
+
+export async function getBreakdown(db: D1Database, pollId: string) {
+  return (await responseDimensions(db, pollId)).breakdown;
+}
+
+/**
+ * 结果聚合：每题各选项计数（级联聚合为树）、答卷维度构成、
+ * includeText 时附带文本答案内容（仅管理端）。
+ * locale 用于按语言输出题干与选项文本。
+ */
+export async function buildResults(db: D1Database, poll: PollRow, includeText: boolean, locale = 'zh',
+  definitions?: { questions: QuestionRow[]; optionsMap: Map<string, OptionRow[]> }): Promise<ResultsPayload> {
+  const questions = definitions?.questions ?? await getQuestions(db, poll.id);
+  const optionsMap = definitions?.optionsMap ?? await getOptionsByQuestionIds(db, questions.map((q) => q.id));
+  const multiIds = questions.filter(q => q.type === 'multi').map(q => q.id);
+  const marks = (ids: unknown[]) => ids.map(() => '?').join(',');
+  // Every selected multi-choice option is a separate row. Count its respondents once.
+  const multiTotals = multiIds.length ? `UNION ALL SELECT question_id, NULL, COUNT(DISTINCT response_id), 1
+    FROM answers WHERE question_id IN (${marks(multiIds)}) GROUP BY question_id` : '';
+  const [dimensions, groups] = await Promise.all([
+    responseDimensions(db, poll.id),
+    db.prepare(
+      `SELECT question_id AS qid, option_id AS oid, COUNT(*) AS count, 0 AS multi_total
+       FROM answers WHERE question_id IN (${marks(questions)}) GROUP BY question_id, option_id
+       ${multiTotals}`
+    ).bind(...questions.map(q => q.id), ...multiIds).all<{qid: string; oid: string | null; count: number; multi_total: number}>(),
+  ]);
+  const { total, breakdown } = dimensions;
+  const counts = new Map<string, number>();
+  const respondents = new Map<string, number>();
+  const isMulti = new Set(multiIds);
+  for (const row of groups.results) {
+    if (row.multi_total || !isMulti.has(row.qid)) {
+      respondents.set(row.qid, (respondents.get(row.qid) ?? 0) + row.count);
+    }
+    if (row.oid) counts.set(row.qid + ':' + row.oid, row.count);
+  }
+  const questionsOut: ResultQuestion[] = [];
   for (const q of questions) {
+    const n = respondents.get(q.id) ?? 0;
     if (q.type === 'text') {
-      const n = (await db.prepare(
-        `SELECT COUNT(*) AS n FROM answers a JOIN responses r ON r.id = a.response_id
-         WHERE a.question_id = ? AND a.text_value IS NOT NULL`
-      ).bind(q.id).first<{ n: number }>())?.n ?? 0;
-      let texts: unknown;
+      let texts: ResultQuestion['texts'];
       if (includeText) {
         const { results } = await db.prepare(
           `SELECT a.text_value AS text, a.created_at AS ts
            FROM answers a JOIN responses r ON r.id = a.response_id
            WHERE a.question_id = ? AND a.text_value IS NOT NULL
            ORDER BY a.created_at DESC LIMIT 200`
-        ).bind(q.id).all();
+        ).bind(q.id).all<{text: string; ts: number}>();
         texts = results ?? [];
       }
       questionsOut.push({
@@ -455,11 +459,11 @@ export async function buildResults(db: D1Database, poll: PollRow, includeText: b
       continue;
     }
     const opts = optionsMap.get(q.id) ?? [];
-    const byId = new Map<string, { id: string; label: string; count: number; children: unknown[] }>();
+    const byId = new Map<string, ResultOption>();
     for (const o of opts) {
-      byId.set(o.id, { id: o.id, label: pick(locale, o.label, o.label_en), count: counts.get(`${q.id}:${o.id}`) ?? 0, children: [] });
+      byId.set(o.id, { id: o.id, label: pick(locale, o.label, o.label_en), count: counts.get(`${q.id}:${o.id}`) ?? 0, percent: 0, children: [] });
     }
-    const roots: { id: string; label: string; count: number; children: unknown[] }[] = [];
+    const roots: ResultOption[] = [];
     for (const o of opts) {
       const node = byId.get(o.id)!;
       const parent = o.parent_id ? byId.get(o.parent_id) : undefined;
@@ -467,14 +471,15 @@ export async function buildResults(db: D1Database, poll: PollRow, includeText: b
       else roots.push(node);
     }
     // 非叶子节点的计数 = 所有叶子后代之和（级联语义：作答落在叶子）
-    const sumUp = (node: { count: number; children: { count: number; children: unknown[] }[] }): number => {
-      node.count = node.count + node.children.reduce((s, ch) => s + sumUp(ch as never), 0);
+    const sumUp = (node: ResultOption): number => {
+      node.count += node.children.reduce((sum, child) => sum + sumUp(child), 0);
+      node.percent = n ? Math.round(node.count * 100 / n) : 0;
       return node.count;
     };
-    for (const root of roots) sumUp(root as never);
+    for (const root of roots) sumUp(root);
     questionsOut.push({
       id: q.id, type: q.type, title: pick(locale, q.title, q.title_en), required: !!q.required,
-      maxChoices: q.max_choices, options: roots,
+      answerCount: n, maxChoices: q.max_choices, options: roots,
     });
   }
   return { total, breakdown, questions: questionsOut };
@@ -517,6 +522,15 @@ export async function exportPoll(db: D1Database, pollId: string): Promise<unknow
 
 export interface DailyPoint { day: string; responses: number; pageviews: number }
 
+// Cron finalizes complete UTC days together. After the most recent stored day,
+// include raw events as well, even when the daily job is several days behind.
+const pageviewDays = `WITH archived AS (
+  SELECT day AS d, SUM(pv) AS c FROM event_daily
+  WHERE poll_id=?1 AND type='pageview' AND day>=date(?2,'unixepoch') AND day<date('now') GROUP BY day
+), recent AS (
+  SELECT date(ts,'unixepoch') AS d, COUNT(*) AS c FROM events WHERE poll_id=?1 AND type='pageview'
+  AND ts>=MAX(?2,COALESCE((SELECT unixepoch(MAX(d),'+1 day') FROM archived),0)) GROUP BY d
+) SELECT d,c FROM archived UNION ALL SELECT d,c FROM recent`;
 /** 近 N 天每日答卷数与浏览量（UTC 日界，用于后台趋势图表） */
 export async function getDailySeries(db: D1Database, pollId: string, days = 14): Promise<DailyPoint[]> {
   const startSec = utcDayStartSec(-(days - 1));
@@ -525,10 +539,7 @@ export async function getDailySeries(db: D1Database, pollId: string, days = 14):
       `SELECT date(created_at, 'unixepoch') AS d, COUNT(*) AS c
        FROM responses WHERE poll_id = ? AND created_at >= ? GROUP BY d`
     ).bind(pollId, startSec).all(),
-    db.prepare(
-      `SELECT date(ts, 'unixepoch') AS d, COUNT(*) AS c
-       FROM events WHERE poll_id = ? AND type = 'pageview' AND ts >= ? GROUP BY d`
-    ).bind(pollId, startSec).all(),
+    db.prepare(pageviewDays).bind(pollId, startSec).all(),
   ]);
   const respMap = new Map<string, number>();
   for (const r of (respRows.results ?? []) as unknown as { d: string; c: number }[]) respMap.set(r.d, r.c);
@@ -545,7 +556,7 @@ export async function getDailySeries(db: D1Database, pollId: string, days = 14):
 /** 某问卷的累计页面浏览量（events 明细；历史数据以 event_daily 为准） */
 export async function getPollPageviews(db: D1Database, pollId: string): Promise<number> {
   const row = await db.prepare(
-    "SELECT COUNT(*) AS n FROM events WHERE poll_id = ? AND type = 'pageview'"
-  ).bind(pollId).first<{ n: number }>();
+    'SELECT SUM(c) AS n FROM (' + pageviewDays + ')'
+  ).bind(pollId, 0).first<{ n: number }>();
   return row?.n ?? 0;
 }

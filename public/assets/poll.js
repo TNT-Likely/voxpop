@@ -1,0 +1,250 @@
+(() => {
+  'use strict';
+  const { T, text, esc, href, info } = window.VoxUI;
+  let data = VoxUI.data('vp-data'),
+    form,
+    refreshTimer,
+    version = 0,
+    refreshId = 0,
+    switchingLanguage = false;
+  const values = {},
+    formState = {};
+  let auto = false;
+  try {
+    auto = localStorage.getItem('vp_ar') === '1';
+  } catch {}
+
+  function rememberReceipt(receipt) {
+    data.receipt = receipt;
+    if (data.preview || data.dedup === 'open') return;
+    try {
+      localStorage.setItem('vp_voted_' + data.id, typeof receipt === 'string' ? receipt : '1');
+    } catch {}
+  }
+  function restoreReceipt() {
+    if (data.preview || data.dedup === 'open') return;
+    if (data.receipt) {
+      rememberReceipt(data.receipt);
+      return;
+    }
+    try {
+      const previous = localStorage.getItem('vp_voted_' + data.id);
+      if (previous) data.receipt = previous === '1' ? true : previous;
+    } catch {}
+  }
+  function rows(options, depth = 0) {
+    return options
+      .map(
+        (option) =>
+          `<div class="result-row" style="--indent:${depth}"><div><span>${esc(option.label)}</span><small>${option.count} · <b>${option.percent}%</b></small></div><div class="track"><i style="width:${option.percent}%"></i></div></div>${rows(option.children, depth + 1)}`
+      )
+      .join('');
+  }
+  function dimension(key, value) {
+    if (value === 'unknown') return T('unknown');
+    if (key === 'device')
+      return (
+        { desktop: text('电脑', 'Desktop'), tablet: text('平板', 'Tablet'), mobile: text('手机', 'Mobile') }[
+          value
+        ] || value
+      );
+    if (key === 'lang') return { zh: text('中文', 'Chinese'), en: text('英文', 'English') }[value] || value;
+    if (key === 'country') {
+      try {
+        return new Intl.DisplayNames([document.documentElement.lang], { type: 'region' }).of(value) || value;
+      } catch {}
+    }
+    return value === 'Other' ? text('其他', 'Other') : value;
+  }
+  function resultsHTML(results) {
+    const responseCount = (n, written = false) =>
+      n === 1 && document.documentElement.lang === 'en'
+        ? written
+          ? '1 written response'
+          : '1 response'
+        : T(written ? 'supplementCount' : 'totalResponses', { n });
+    const groups = Object.entries(results.breakdown).map(
+      ([key, group]) =>
+        `<div><h3>${T(key)}</h3><dl class="breakdown-list">${Object.entries(group)
+          .map(([name, n]) => `<div><dt>${esc(dimension(key, name))}</dt><dd>${n}</dd></div>`)
+          .join('')}</dl></div>`
+    );
+    return `<div class="section-head"><h2>${text('投票结果', 'Poll results')}</h2><span class="hint">${responseCount(results.total)}</span></div>
+      <div class="actions result-tools"><button type="button" class="btn small" data-refresh>${text('刷新', 'Refresh')}</button><label class="checkline"><input type="checkbox" data-auto${auto ? ' checked' : ''}>${T('autoRefresh')}</label><output class="feedback" aria-live="polite"></output></div>
+      ${results.questions.map((q, i) => `<section class="panel"><div class="q-meta">${String(i + 1).padStart(2, '0')} / ${VoxForm.kind(q.type)}</div><h3>${esc(q.title)}</h3><p class="hint">${responseCount(q.answerCount, q.type === 'text')}${q.type === 'multi' ? ' · ' + text('各项按本题答卷数计算', 'Share of respondents choosing each option') : ''}</p>${rows(q.options || [])}</section>`).join('')}
+      ${results.total ? `<details class="panel"><summary>${T('composition')}</summary><div class="reg-grid">${groups.join('')}</div></details>` : `<p class="empty">${T('noResponses')}</p>`}`;
+  }
+  async function refresh(manual) {
+    const current = version,
+      request = ++refreshId;
+    try {
+      const response = await fetch(href('/api/polls/' + data.id + '/results'), { cache: 'no-store' });
+      if (!response.ok) throw Error();
+      const result = await response.json();
+      if (current !== version || request !== refreshId) return;
+      // An edge cache may still contain the count from before this response was submitted.
+      if (
+        result.total >= (data.results?.total || 0) &&
+        JSON.stringify(result) !== JSON.stringify(data.results)
+      ) {
+        data.results = result;
+        const section = document.getElementById('poll-results');
+        if (section) {
+          const detailsOpen = section.querySelector('details')?.open;
+          const focused = section.contains(document.activeElement) && document.activeElement;
+          section.innerHTML = resultsHTML(result);
+          if (detailsOpen && section.querySelector('details')) section.querySelector('details').open = true;
+          if (focused?.matches?.('[data-refresh], [data-auto], summary'))
+            section
+              .querySelector(
+                focused.matches('[data-refresh]')
+                  ? '[data-refresh]'
+                  : focused.matches('[data-auto]')
+                    ? '[data-auto]'
+                    : 'summary'
+              )
+              ?.focus({ preventScroll: true });
+        } else render();
+      }
+      if (manual) info(text('结果已刷新', 'Results refreshed'));
+    } catch {
+      if (manual && current === version) info(T('networkError'));
+    }
+  }
+  function failure(code = 'networkError') {
+    return Object.assign(new Error(T(code)), { code });
+  }
+  async function submit(answers, token) {
+    if (data.preview)
+      return () =>
+        text('试填通过，这次预览不会计入答卷。', 'Test passed. This preview does not count as a response.');
+    const current = ++version;
+    let response, reply;
+    try {
+      response = await fetch(href('/api/polls/' + data.id + '/respond'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          answers,
+          lang: data.locale,
+          dims: VoxUI.detectDims(),
+          turnstileToken: token,
+          sessionId: VoxUI.sessionId(),
+        }),
+      });
+      reply = await response.json();
+    } catch {
+      throw failure();
+    }
+    if (reply.error === 'poll_closed') {
+      location.reload();
+      return;
+    }
+    if (response.status === 409 && reply.error === 'already_responded') {
+      rememberReceipt(reply.receipt || true);
+      // If the first response was lost in transit, recover its receipt and private results from the server.
+      if (!reply.receipt || (data.policy === 'after_vote' && !data.results)) {
+        try {
+          const page = await fetch(location.href, { cache: 'no-store' });
+          if (page.ok && current === version) {
+            const recovered = VoxUI.data(
+              'vp-data',
+              new DOMParser().parseFromString(await page.text(), 'text/html')
+            );
+            if (recovered?.id === data.id) {
+              if (recovered.receipt) rememberReceipt(recovered.receipt);
+              data.results = recovered.results;
+              data.closed = recovered.closed;
+            }
+          }
+        } catch {
+          /* The server already confirmed the response. */
+        }
+      }
+    } else {
+      if (!response.ok || !reply.ok) throw failure(reply.error);
+      rememberReceipt(reply.receipt || true);
+      data.results = reply.results;
+    }
+    render(true);
+  }
+  function render(focusReceipt = false) {
+    form?.dispose();
+    form = null;
+    clearInterval(refreshTimer);
+    const root = document.getElementById('vp-root'),
+      locked = !!data.receipt || data.closed;
+    let html = '';
+    if (locked)
+      html += `<section class="panel receipt"><span class="seal" aria-hidden="true">${data.receipt ? '✓' : '◷'}</span><div><h2 tabindex="-1">${data.receipt ? text('你的答卷已收录', 'Your response is in') : T('statusClosed')}</h2><p>${typeof data.receipt === 'string' ? text('答卷编号 ', 'Response ') + esc(data.receipt) : T(data.receipt ? 'alreadySubmitted' : 'closedBanner')}</p></div></section>`;
+    if (!locked && data.view !== 'results') html += '<div id="poll-form"></div>';
+    if (data.results) html += '<section id="poll-results">' + resultsHTML(data.results) + '</section>';
+    else if (locked || data.view === 'results')
+      html += `<p class="notice">${data.policy === 'after_close' ? T('resultsHiddenNotice') : data.receipt ? T('resultsHidden') : text('提交答卷后即可查看结果。', 'Submit your response to see the results.')}</p>`;
+    if (!locked && data.view === 'results')
+      html += `<a class="btn" href="${esc(href('/p/' + data.id))}">${text('打开问卷', 'Open poll')}</a>`;
+    root.innerHTML = html + '<output class="feedback" aria-live="polite"></output>';
+    const host = root.querySelector('#poll-form');
+    if (host)
+      form = VoxForm.mount(host, data.questions, values, {
+        label: data.preview ? text('检查试填', 'Check test answers') : text('提交答卷', 'Submit response'),
+        siteKey: data.siteKey,
+        onSubmit: submit,
+        preview: data.preview,
+        state: formState,
+      });
+    const resultLink = document.querySelector('[data-results-link]');
+    if (resultLink) resultLink.hidden = !data.results;
+    if (data.results)
+      refreshTimer = setInterval(() => {
+        if (auto && !document.hidden) refresh(false);
+      }, 30000);
+    if (focusReceipt) root.querySelector('.receipt h2')?.focus();
+  }
+  document.addEventListener('change', (event) => {
+    if (!event.target.matches('[data-auto]')) return;
+    auto = event.target.checked;
+    try {
+      localStorage.setItem('vp_ar', auto ? '1' : '0');
+    } catch {}
+  });
+  document.addEventListener('click', async (event) => {
+    if (event.target.closest('[data-refresh]')) {
+      refresh(true);
+      return;
+    }
+    const link = event.target.closest('.vp-lang');
+    if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (switchingLanguage || form?.busy()) return;
+    const current = ++version;
+    switchingLanguage = true;
+    try {
+      const response = await fetch(link.href, { cache: 'no-store' });
+      if (!response.ok) throw Error();
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const next = VoxUI.data('vp-data', doc);
+      if (!next || current !== version || next.id !== data.id) return;
+      form?.dispose();
+      form = null;
+      for (const id of ['header', 'view', 'footer', 'vp-locale']) {
+        const node = doc.getElementById(id);
+        if (node) document.getElementById(id)?.replaceWith(document.importNode(node, true));
+      }
+      data = next;
+      document.documentElement.lang = doc.documentElement.lang;
+      document.title = doc.title;
+      history.replaceState(null, '', response.url);
+      VoxUI.refreshLocale();
+      restoreReceipt();
+      render();
+      document.querySelector('.vp-lang')?.focus({ preventScroll: true });
+    } catch {
+      if (current === version) info(T('networkError'));
+    } finally {
+      switchingLanguage = false;
+    }
+  });
+  restoreReceipt();
+  render();
+})();

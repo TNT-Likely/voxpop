@@ -1,261 +1,136 @@
-/* 后台视图层：纯渲染函数（无路由、无鉴权），由 routes/admin.ts 调用 */
-import type { Env, PollRow } from '../types';
-import { esc, fmtDate, isClosed, jsonForScript } from '../lib/util';
-import { t } from '../lib/i18n';
-import type { CrossAnalysis, CrossQuestion, DailyPoint, RegistryEntry, ResultsPayload } from '../lib/db';
+import type { PollRow } from '../types';
+import type { adminListPolls, DashboardStats, PollFilters, RegistryEntry } from '../lib/db';
+import { pick } from '../lib/db';
+import { words } from '../lib/html';
+import { type Locale } from '../lib/i18n';
+import { localPath } from '../lib/locale';
+import { esc, fmtDate, isClosed, MAX_DATE_SECONDS } from '../lib/util';
 
-export function sanitizeTags(input: string): string {
-  return input
-    .split(/[,，\s]+/)
-    .filter(Boolean)
-    .map((tag) => tag.toLowerCase())
-    .filter((tag) => /^[a-z0-9_-]{1,32}$/.test(tag))
-    .filter((tag, i, arr) => arr.indexOf(tag) === i)
-    .slice(0, 8)
-    .join(',');
+export interface Registry { apps: RegistryEntry[]; channels: RegistryEntry[] }
+export type ReportTab = 'results' | 'audience' | 'distribution' | 'settings';
+export const url = (path: string, loc: Locale) => esc(localPath(path, loc));
+export const field = (label: string, control: string) => `<label class="field"><span>${esc(label)}</span>${control}</label>`;
+export const hidden = (name: string, value: string) => `<input type="hidden" name="${esc(name)}" value="${esc(value)}">`;
+export const select = (name: string, choices: [string, string][], selected: string) =>
+  `<select name="${esc(name)}">${choices.map(([value, label]) => `<option value="${esc(value)}"${value === selected ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
+export const tags = (s: string) => s.split(',').filter(Boolean);
+export const tagChoices = (items: RegistryEntry[]): [string, string][] => items.map(x => [x.slug, x.name]);
+export const reportPath = (id: string, tab: ReportTab) => '/admin/p/' + encodeURIComponent(id) + '?tab=' + tab;
+export const back = (loc: Locale) => `<a class="back" href="${url('/admin', loc)}">‹ ${words(loc)('工作台', 'Workspace')}</a>`;
+export const metrics = (items: [string, number][], loc: Locale) =>
+  `<div class="metrics" style="--columns:${items.length}">${items.map(([k, v]) => `<div><span>${esc(k)}</span><b>${v.toLocaleString(loc)}</b></div>`).join('')}</div>`;
+export const statusBadge = (p: PollRow, loc: Locale) => {
+  const l = words(loc);
+  const label = p.status === 'draft' ? l('草稿', 'Draft') : p.status === 'closed' ? l('已截止', 'Closed') :
+    isClosed(p) ? l('已到期', 'Expired') : l('进行中', 'Open');
+  return `<span class="status${p.status === 'open' && !isClosed(p) ? ' open' : ''}">${label}</span>`;
+};
+
+const messages: Record<string, [string, string]> = {
+  saved: ['问卷设置已保存。', 'Poll settings saved.'],
+  closed: ['问卷已截止收集。', 'The poll is closed.'],
+  opened: ['问卷已重新开放。', 'The poll is open again.'],
+  deleted: ['问卷及其答卷已删除。', 'The poll and its responses were deleted.'],
+  tag_saved: ['标签已保存。', 'Tag saved.'],
+  tag_removed: ['标签已移除。', 'Tag removed.'],
+  tag_in_use: ['仍有问卷使用该标签。请先在问卷设置中移除它。', 'A poll still uses this tag. Remove it from poll settings first.'],
+  invalid_tag: ['请填写有效的标识和显示名。标识支持小写字母、数字、下划线和连字符。', 'Enter a display name and a slug using lowercase letters, digits, underscores or hyphens.'],
+  bad_deadline: ['请选择有效的未来截止日期，或清空日期以长期开放。', 'Choose a valid future closing date or clear the date to keep the poll open.'],
+  invalid_settings: ['请检查标题、强调色及标签。每组最多 8 个，统计维度仅支持小写字母、数字和下划线。', 'Check the title, accent, and tags. Each group allows up to 8 entries. Analytics keys accept lowercase letters, digits and underscores.'],
+};
+export function notice(code: string | undefined, loc: Locale) {
+  if (!code || !Object.hasOwn(messages, code)) return '';
+  const bad = ['tag_in_use', 'invalid_tag', 'bad_deadline', 'invalid_settings'].includes(code);
+  return `<p class="notice ws-notice${bad ? ' ws-error' : ''}" role="${bad ? 'alert' : 'status'}">${words(loc)(...messages[code])}</p>`;
 }
 
-export function loginFormRaw(loc: Parameters<typeof t>[0], error: string): string {
-  return `<div class="vp-login">
-  <h1>${esc(t(loc, 'adminTitle'))}</h1>
-  ${error ? `<p class="vp-error">${esc(error)}</p>` : ''}
-  <form method="post" action="/admin/login">
-    <div class="vp-field"><label>${esc(t(loc, 'adminKeyLabel'))}</label><input type="password" name="password" autofocus autocomplete="current-password"></div>
-    <button class="vp-btn">${esc(t(loc, 'loginBtn'))}</button>
-  </form>
-</div>`;
+export function loginFormRaw(loc: Locale, error: string, next: string) {
+  const l = words(loc);
+  return `<section class="login panel"><span class="seal" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg></span>
+    <div class="heading"><h1>${l('进入管理工作台', 'Sign in to the workspace')}</h1><p>${l('使用管理员密钥查看答卷报告和管理问卷。', 'Use your admin key to review responses and manage polls.')}</p></div>
+    <form method="post" action="${url('/admin/login', loc)}">${hidden('next', next)}
+    ${field(l('管理员密钥', 'Admin key'), '<input name="password" type="password" required autocomplete="current-password" spellcheck="false">')}
+    ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
+    <button class="btn primary">${l('进入工作台', 'Sign in')} →</button></form></section>`;
 }
 
-export function registryHtml(loc: Parameters<typeof t>[0], apps: RegistryEntry[], channels: RegistryEntry[]): string {
-  const col = (kindLabel: string, kind: 'app' | 'channel', list: RegistryEntry[]) => `
-  <div class="vp-admin-q">
-    <h3>${esc(kindLabel)}</h3>
-    ${list.length ? `<ul class="vp-reg-list">${list.map((x) => `<li><code>${esc(x.slug)}</code><span>${esc(x.name)}</span>
-      <form method="post" action="/admin/registry/delete" class="inline"><input type="hidden" name="kind" value="${kind}"><input type="hidden" name="slug" value="${esc(x.slug)}"><button class="vp-btn danger small">${esc(t(loc, 'delTag'))}</button></form></li>`).join('')}</ul>`
-      : `<p class="vp-muted">${esc(t(loc, 'noTags'))}</p>`}
-    <form method="post" action="/admin/registry/add" class="vp-field-row">
-      <input type="hidden" name="kind" value="${kind}">
-      <div class="vp-field" style="flex:1 1 120px"><label>${esc(t(loc, 'slugLabel'))}</label><input name="slug" maxlength="32" placeholder="mychannel" required></div>
-      <div class="vp-field" style="flex:1 1 120px"><label>${esc(t(loc, 'nameLabel'))}</label><input name="name" maxlength="32" placeholder="显示名" required></div>
-      <div class="vp-field" style="flex:0 0 auto; align-self: flex-end"><button class="vp-btn ghost small">${esc(t(loc, 'addTag'))}</button></div>
-    </form>
-  </div>`;
-  return `
-  <div class="vp-admin-head">
-    <h1 class="vp-title">${esc(t(loc, 'registryTitle'))}</h1>
-    <a class="vp-link" href="/admin">${esc(t(loc, 'backToList'))}</a>
-  </div>
-  <p class="vp-banner">${esc(t(loc, 'registryHint'))}</p>
-  <div class="vp-field-row">
-    ${col(t(loc, 'kindApps'), 'app', apps)}
-    ${col(t(loc, 'kindChannels'), 'channel', channels)}
-  </div>`;
+export function registryHtml(loc: Locale, registry: Registry, message?: string) {
+  const l = words(loc);
+  const column = (kind: 'app' | 'channel', list: RegistryEntry[]) => `<section class="panel"><h2>${kind === 'app' ? l('应用', 'Apps') : l('渠道', 'Channels')}</h2>
+    <ul class="registry">${list.map(x => `<li><div><b>${esc(x.name)}</b><code>${esc(x.slug)}</code></div>
+      <form method="post" action="${url('/admin/registry/delete', loc)}" data-confirm="${esc(l('移除标签「' + x.name + '」？', 'Remove the tag “' + x.name + '”?'))}">
+      ${hidden('kind', kind)}${hidden('slug', x.slug)}<button class="text-btn">${l('移除', 'Remove')}</button></form></li>`).join('') || `<li>${l('暂无标签', 'No tags yet')}</li>`}</ul>
+    <form method="post" action="${url('/admin/registry/add', loc)}">${hidden('kind', kind)}
+    ${field(l('标识', 'Slug'), '<input name="slug" maxlength="32" required pattern="[a-z0-9_\\-]{1,32}" placeholder="beta" autocapitalize="none" spellcheck="false">')}
+    ${field(l('显示名', 'Display name'), '<input name="name" maxlength="32" required>')}
+    <button class="btn">${l('添加标签', 'Add tag')}</button></form></section>`;
+  return `${back(loc)}<div class="heading"><h1>${l('应用与渠道标签', 'App and channel tags')}</h1><p>${l('这些标签决定哪些应用和渠道可以发现一份问卷。', 'These tags determine which apps and channels can discover a poll.')}</p></div>
+    ${notice(message, loc)}<div class="reg-grid">${column('app', registry.apps)}${column('channel', registry.channels)}</div>`;
 }
 
-export function dashboardHtml(
-  loc: Parameters<typeof t>[0],
-  polls: (PollRow & { response_count: number })[],
-  stats: { totalResponses: number; todayResponses: number; activePolls: number; totalPolls: number }
-): string {
-  const rows = polls.map((p) => {
-    const closed = isClosed(p);
-    const badge = p.status === 'closed' ? t(loc, 'statusClosed') : closed ? t(loc, 'statusExpired') : t(loc, 'statusOpen');
-    const action = p.status === 'open' ? 'close' : 'open';
-    const actionLabel = p.status === 'open' ? t(loc, 'close') : t(loc, 'reopen');
-    const visLabel = t(loc, p.visibility === 'listed' ? 'listedBadge' : 'unlistedBadge');
-    const visAction = p.visibility === 'listed' ? 'unlist' : 'list';
-    const visActionLabel = p.visibility === 'listed' ? t(loc, 'listOff') : t(loc, 'listOn');
-    return `<tr>
-    <td><a href="/admin/p/${p.id}">${esc(p.title)}</a></td>
-    <td><code>${p.id}</code></td>
-    <td><span class="vp-badge ${closed ? 'off' : 'on'}">${esc(badge)}</span> <span class="vp-badge ${p.visibility === 'listed' ? 'on' : 'off'}">${esc(visLabel)}</span></td>
-    <td>${p.response_count}</td>
-    <td>${fmtDate(p.created_at)}</td>
-    <td class="vp-actions">
-      <form method="post" action="/admin/polls/${p.id}/${action}" class="inline"><button class="vp-btn ghost small">${esc(actionLabel)}</button></form>
-      <form method="post" action="/admin/polls/${p.id}/${visAction}" class="inline"><button class="vp-btn ghost small">${esc(visActionLabel)}</button></form>
-      <form method="post" action="/admin/polls/${p.id}/delete" class="inline" onsubmit="return confirm('${esc(t(loc, 'confirmDelete'))}')"><button class="vp-btn danger small">${esc(t(loc, 'delete'))}</button></form>
-    </td>
-  </tr>`;
-  }).join('');
-  return `
-  <div class="vp-admin-head">
-    <h1 class="vp-title">${esc(t(loc, 'adminTitle'))}</h1>
-    <div>
-      <a class="vp-btn" href="/admin/new">${esc(t(loc, 'newPoll'))}</a>
-      <a class="vp-btn ghost" href="/admin/registry">${esc(t(loc, 'registryTitle'))}</a>
-      <form method="post" action="/admin/logout" class="inline"><button class="vp-btn ghost">${esc(t(loc, 'logout'))}</button></form>
-    </div>
-  </div>
-  ${polls.length
-    ? `<div class="vp-stat-row">
-        <div class="vp-stat"><b>${stats.totalResponses}</b><span>${esc(t(loc, 'statTotal'))}</span></div>
-        <div class="vp-stat"><b>${stats.todayResponses}</b><span>${esc(t(loc, 'statToday'))}</span></div>
-        <div class="vp-stat"><b>${stats.activePolls}</b><span>${esc(t(loc, 'statActive'))}</span></div>
-        <div class="vp-stat"><b>${stats.totalPolls}</b><span>${esc(t(loc, 'statPolls'))}</span></div>
-      </div>
-      <div class="vp-table-wrap"><table class="vp-table"><thead><tr><th>${esc(t(loc, 'thTitle'))}</th><th>ID</th><th>${esc(t(loc, 'thStatus'))}</th><th>${esc(t(loc, 'thResponses'))}</th><th>${esc(t(loc, 'thCreated'))}</th><th>${esc(t(loc, 'thActions'))}</th></tr></thead><tbody>${rows}</tbody></table></div>`
-    : `<p class="vp-empty">${esc(t(loc, 'noPolls'))}</p>`}`;
-}
-
-interface OptNode { id: string; label: string; count: number; children: OptNode[] }
-
-function typeLabel(loc: Parameters<typeof t>[0], type: string): string {
-  const map: Record<string, string> = { single: 'typeSingle', multi: 'typeMulti', cascade: 'typeCascade', text: 'typeText' };
-  return t(loc, map[type] ?? type);
-}
-
-export function detailHtml(
-  loc: Parameters<typeof t>[0],
-  poll: PollRow,
-  results: ResultsPayload,
-  origin: string,
-  trend: DailyPoint[],
-  pv: number,
-  reg: { apps: Map<string, string>; channels: Map<string, string> },
-  regLists: { apps: RegistryEntry[]; channels: RegistryEntry[] },
-  crossData: CrossAnalysis
-): string {
-  const regApps = regLists.apps;
-  const regChannels = regLists.channels;
-  const closed = isClosed(poll);
-  const badge = poll.status === 'closed' ? t(loc, 'statusClosed') : closed ? t(loc, 'statusExpired') : t(loc, 'statusOpen');
-  const link = `${origin}/p/${poll.id}`;
-  const embedCode = `<script src="${origin}/embed.js"></script>\n<div class="voxpop-poll" data-poll="${poll.id}"></div>`;
-
-  let qs = '';
-  for (const qRaw of results.questions) {
-    const q = qRaw as {
-      id: string; type: string; title: string; required: boolean;
-      answerCount?: number; texts?: unknown; options?: OptNode[];
-    };
-    qs += `<section class="vp-admin-q"><h3>${esc(q.title)} <small class="vp-chip">${esc(typeLabel(loc, q.type))}${q.required ? '' : esc(t(loc, 'optionalPostfix'))}</small></h3>`;
-    if (q.type === 'text') {
-      qs += `<p class="vp-muted">${esc(t(loc, 'supplementCount', { n: q.answerCount ?? 0 }))}</p><ul class="vp-texts">`;
-      for (const txt of (q.texts ?? []) as { text: string; ts: number }[]) {
-        qs += `<li>${esc(txt.text)} <small>${fmtDate(txt.ts)}</small></li>`;
-      }
-      qs += '</ul>';
-    } else {
-      const flat: { o: OptNode; depth: number }[] = [];
-      const walk = (list: OptNode[], depth: number) => {
-        for (const o of list) {
-          flat.push({ o, depth });
-          walk(o.children ?? [], depth + 1);
-        }
-      };
-      walk(q.options ?? [], 0);
-      const sum = flat.reduce((acc, x) => acc + x.o.count, 0) || 1;
-      for (const x of flat) {
-        const pct = Math.round((x.o.count * 100) / sum);
-        qs += `<div class="vp-row"><span class="vp-row-label" style="padding-left:${x.depth * 16}px">${esc(x.o.label)}</span><span class="vp-bar"><span class="vp-bar-fill" style="width:${pct}%"></span></span><span class="vp-row-num">${x.o.count} · ${pct}%</span></div>`;
-      }
-    }
-    qs += '</section>';
-  }
-
-  const bdPairs = [['device', 'device'], ['browser', 'browser'], ['os', 'os'], ['country', 'country'], ['lang', 'lang']] as const;
-  let bd = '';
-  for (const [key, labelKey] of bdPairs) {
-    const entries = Object.entries(results.breakdown[key] ?? {});
-    if (entries.length === 0) continue;
-    bd += `<div class="vp-bd"><h4>${esc(t(loc, labelKey))}</h4>${entries
-      .map(([k, v]) => `<span class="vp-chip">${esc(k || t(loc, 'unknown'))} · ${v}</span>`)
-      .join('')}</div>`;
-  }
-
-  const hasChartData = results.total > 0 || trend.some((x) => x.responses > 0 || x.pageviews > 0);
-  const charts = hasChartData ? `
-  <h2 class="vp-section">${esc(t(loc, 'trendTitle'))}</h2>
-  <div class="vp-chart-wide"><canvas id="vp-trend" height="110"></canvas></div>
-  <h2 class="vp-section">${esc(t(loc, 'composition'))}</h2>
-  <div class="vp-charts">
-    <div class="vp-chart-box"><h4>${esc(t(loc, 'device'))}</h4><canvas id="vp-ch-device"></canvas></div>
-    <div class="vp-chart-box"><h4>${esc(t(loc, 'browser'))}</h4><canvas id="vp-ch-browser"></canvas></div>
-    <div class="vp-chart-box"><h4>${esc(t(loc, 'os'))}</h4><canvas id="vp-ch-os"></canvas></div>
-    <div class="vp-chart-box"><h4>${esc(t(loc, 'country'))}</h4><canvas id="vp-ch-country"></canvas></div>
-    <div class="vp-chart-box"><h4>${esc(t(loc, 'lang'))}</h4><canvas id="vp-ch-lang"></canvas></div>
-  </div>
-  <script type="application/json" id="vp-chart-data">${jsonForScript({ trend, breakdown: results.breakdown })}</script>` : '';
-
-  const tagNames = (tags: string, map: Map<string, string>) =>
-    tags ? tags.split(',').map((s) => esc(map.get(s) ?? s)).join('、') : '';
-  const visForm = poll.visibility === 'listed'
-    ? `<form method="post" action="/admin/polls/${poll.id}/unlist" class="inline"><button class="vp-btn ghost small">${esc(t(loc, 'listOff'))}</button></form>`
-    : `<form method="post" action="/admin/polls/${poll.id}/list" class="inline"><button class="vp-btn ghost small">${esc(t(loc, 'listOn'))}</button></form>`;
-  const appsTags = tagNames(poll.apps, reg.apps);
-  const channelTags = tagNames(poll.channels, reg.channels);
-
-  return `
-  <div class="vp-admin-head">
-    <h1 class="vp-title">${esc(poll.title)}</h1>
-    <span class="vp-badge ${closed ? 'off' : 'on'}">${esc(badge)}</span>
-  </div>
-  <p class="vp-meta">ID <code>${poll.id}</code> · ${esc(t(loc, 'thCreated'))} ${fmtDate(poll.created_at)}${poll.close_at ? ` · ${esc(t(loc, 'closingOn', { date: fmtDate(poll.close_at) }))}` : ''} · ${esc(t(loc, poll.visibility === 'listed' ? 'listedBadge' : 'unlistedBadge'))}${appsTags ? ` · app: ${appsTags}` : ''}${channelTags ? ` · ${esc(t(loc, 'kindChannels'))}: ${channelTags}` : ''}${poll.extra_keys ? ` · ${esc(poll.extra_keys)}` : ''}</p>
-  <div class="vp-admin-actions">
-    <a class="vp-btn ghost" href="/p/${poll.id}" target="_blank" rel="noopener">${esc(t(loc, 'viewPage'))}</a>
-    <a class="vp-btn ghost" href="/admin/polls/${poll.id}/export">${esc(t(loc, 'exportJson'))}</a>
-    <a class="vp-btn ghost" href="/admin/polls/${poll.id}/export?format=csv">CSV</a>
-    <form method="post" action="/admin/polls/${poll.id}/${poll.status === 'open' ? 'close' : 'open'}" class="inline"><button class="vp-btn ghost">${esc(t(loc, poll.status === 'open' ? 'close' : 'reopen'))}</button></form>
-    ${visForm}
-    <form method="post" action="/admin/polls/${poll.id}/delete" class="inline" onsubmit="return confirm('${esc(t(loc, 'confirmDelete'))}')"><button class="vp-btn danger">${esc(t(loc, 'delete'))}</button></form>
-  </div>
-  <div class="vp-field-row">
-    <div class="vp-field" style="flex:2 1 260px"><label>${esc(t(loc, 'publicLink'))}</label><input readonly value="${esc(link)}" onclick="this.select()"></div>
-  </div>
-  <form method="post" action="/admin/polls/${poll.id}/meta" class="vp-meta-form">
-    <div class="vp-field-row">
-      <div class="vp-field" style="flex:0 1 140px"><label>${esc(t(loc, 'accentLabel'))}</label>
-        <input type="color" name="accent" value="${esc(poll.accent || '#f8c91c')}">
-      </div>
-      <div class="vp-field" style="flex:2 1 260px"><label>${esc(t(loc, 'titleEnLabel'))}</label>
-        <input name="titleEn" value="${esc(poll.title_en)}" maxlength="80" placeholder="English title (optional)">
-      </div>
-      <div class="vp-field" style="flex:2 1 300px"><label>${esc(t(loc, 'appsLabel'))}</label>
-        <div class="vp-checks">${regApps.map((a) => `<label class="vp-check"><input type="checkbox" name="apps" value="${esc(a.slug)}"${poll.apps.split(',').includes(a.slug) ? ' checked' : ''}> ${esc(a.name)} <code class="vp-slug">${esc(a.slug)}</code></label>`).join('') || `<span class="vp-muted">${esc(t(loc, 'noTags'))}</span>`}</div>
-      </div>
-      <div class="vp-field" style="flex:2 1 300px"><label>${esc(t(loc, 'channelsLabel'))}</label>
-        <div class="vp-checks">${regChannels.map((ch) => `<label class="vp-check"><input type="checkbox" name="channels" value="${esc(ch.slug)}"${poll.channels.split(',').includes(ch.slug) ? ' checked' : ''}> ${esc(ch.name)} <code class="vp-slug">${esc(ch.slug)}</code></label>`).join('') || `<span class="vp-muted">${esc(t(loc, 'noTags'))}</span>`}</div>
-      </div>
-      <div class="vp-field" style="flex:0 0 auto; align-self: flex-end;"><button class="vp-btn ghost small">${esc(t(loc, 'setAccent'))}</button></div>
-    </div>
-  </form>
-  <div class="vp-field"><label>${esc(t(loc, 'embedCode'))}</label><textarea readonly rows="3" onclick="this.select()">${esc(embedCode)}</textarea></div>
-  <h2 class="vp-section">${esc(t(loc, 'resultsTitle', { n: results.total, m: pv }))}</h2>
-  ${qs || `<p class="vp-muted">${esc(t(loc, 'noResponses'))}</p>`}
-  <h2 class="vp-section">${esc(t(loc, 'composition'))}</h2>
-  ${bd || `<p class="vp-muted">${esc(t(loc, 'noData'))}</p>`}
-  ${charts}
-  ${crossSection(loc, crossData)}
-  <p class="vp-muted" style="margin-top:24px"><a href="/admin">← ${esc(t(loc, 'backToList'))}</a></p>`;
-}
-
-function crossSection(loc: Parameters<typeof t>[0], data: CrossAnalysis): string {
-  const hasAny = data.cross.length > 0 || data.crossLang.length > 0 || Object.keys(data.extraDist).length > 0;
-  if (!hasAny) return '';
-  const table = (title: string, q: CrossQuestion) => {
-    const devices = Array.from(new Set(q.rows.flatMap((r) => Object.keys(r.counts))));
-    let h = `<section class="vp-admin-q"><h3>${esc(q.title)} <small class="vp-chip">${esc(title)}</small></h3><div class="vp-table-wrap"><table class="vp-table" style="min-width:0"><thead><tr><th> </th>${devices.map((d) => `<th>${esc(d || t(loc, 'unknown'))}</th>`).join('')}<th>${esc(t(loc, 'totalLabel'))}</th></tr></thead><tbody>`;
-    for (const r of q.rows) {
-      h += `<tr><td>${esc(r.label)}</td>${devices.map((d) => `<td>${r.counts[d] ?? 0}</td>`).join('')}<td><b>${r.total}</b></td></tr>`;
-    }
-    return h + '</tbody></table></div></section>';
+export function dashboardHtml(loc: Locale, f: PollFilters, page: Awaited<ReturnType<typeof adminListPolls>>, stats: DashboardStats, reg: Registry, message?: string) {
+  const l = words(loc), all: [string, string] = ['', l('全部', 'All')];
+  const filtersActive = Boolean(f.search || f.status || f.visibility || f.app || f.channel);
+  const title = (p: PollRow) => esc(pick(loc, p.title, p.title_en));
+  const pagePath = (n: number) => {
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(f)) if (k !== 'page' && v) params.set(k, String(v));
+    if (n !== 1) params.set('page', String(n));
+    return url('/admin?' + params, loc);
   };
-  let html = '';
-  if (data.cross.length > 0) {
-    html += `<h2 class="vp-section">${esc(t(loc, 'crossTitle'))}</h2>` + data.cross.map((q) => table(t(loc, 'device'), q)).join('');
-  }
-  if (data.crossLang.length > 0) {
-    html += `<h2 class="vp-section">${esc(t(loc, 'crossLangTitle'))}</h2>` + data.crossLang.map((q) => table(t(loc, 'lang'), q)).join('');
-  }
-  if (Object.keys(data.extraDist).length > 0) {
-    html += `<h2 class="vp-section">${esc(t(loc, 'dimsTitle'))}</h2>`;
-    for (const key of Object.keys(data.extraDist)) {
-      const entries = Object.entries(data.extraDist[key]).sort((a, b) => b[1] - a[1]).slice(0, 12);
-      html += `<div class="vp-bd"><h4>${esc(key)}</h4>${entries
-        .map(([v, n]) => `<span class="vp-chip">${esc(v)} · ${n}</span>`)
-        .join('')}</div>`;
-    }
-  }
-  return html;
+  const pager = (n: number, text: string) => n < 1 || n > page.pages ? `<button class="btn small" disabled>${text}</button>` : `<a class="btn small" href="${pagePath(n)}">${text}</a>`;
+  const rows = page.polls.map(p => `<tr><td><a class="row-title" href="${url(reportPath(p.id, 'results'), loc)}">${title(p)}</a>
+    <small>${p.visibility === 'listed' ? l('已收录', 'Listed') : l('凭链接参与', 'By link')} · ${fmtDate(p.created_at, loc)}</small></td><td>${statusBadge(p, loc)}</td><td>${p.response_count.toLocaleString(loc)}</td>
+    <td><a class="icon-btn" href="${url(reportPath(p.id, 'results'), loc)}" aria-label="${l('打开报告', 'Open report')} · ${title(p)}">›</a></td></tr>`).join('');
+  return `<div class="title-row"><div class="heading"><h1>${l('管理工作台', 'Workspace')}</h1></div><div class="actions">
+    <a class="btn" href="${url('/admin/registry', loc)}">${l('标签维护', 'Tag registry')}</a><a class="btn primary" href="${url('/admin/new', loc)}">＋ ${l('后台建卷', 'Create poll')}</a></div></div>
+    ${notice(message, loc)}${metrics([[l('收到的答卷', 'Total responses'), stats.totalResponses], [l('今日答卷', 'Responses today'), stats.todayResponses], [l('进行中', 'Open polls'), stats.activePolls], [l('全部问卷', 'All polls'), stats.totalPolls]], loc)}
+    <section class="panel"><div class="section-head"><h2>${l('问卷管理', 'Manage polls')}</h2><form method="post" action="${url('/admin/logout', loc)}"><button class="text-btn">${l('退出登录', 'Sign out')}</button></form></div>
+    <form method="get" action="/admin">${hidden('lang', loc)}<div class="filters">
+    ${field(l('搜索', 'Search'), `<input type="search" name="search" maxlength="100" value="${esc(f.search)}" placeholder="${l('问卷标题或 ID', 'Poll title or ID')}">`)}
+    ${field(l('状态', 'Status'), select('status', [all, ['open', l('进行中', 'Open')], ['closed', l('已截止', 'Closed')], ['expired', l('已到期', 'Expired')]], f.status))}
+    ${field(l('收录', 'Visibility'), select('visibility', [all, ['listed', l('已收录', 'Listed')], ['unlisted', l('未收录', 'Unlisted')]], f.visibility))}</div>
+    <details class="extra-filters"${f.app || f.channel ? ' open' : ''}><summary>${l('应用与渠道筛选', 'Filter by app or channel')}</summary><div class="two-fields">
+    ${field(l('应用', 'App'), select('app', [all, ...tagChoices(reg.apps)], f.app))}${field(l('渠道', 'Channel'), select('channel', [all, ...tagChoices(reg.channels)], f.channel))}</div></details>
+    <div class="ws-filter-actions"><button class="btn small">${l('应用筛选', 'Apply filters')}</button>${filtersActive ? `<a class="text-btn" href="${url('/admin', loc)}">${l('清除筛选', 'Clear filters')}</a>` : ''}</div></form>
+    ${rows ? `<div class="table-frame"><table class="desk-table"><thead><tr><th>${l('问卷', 'Poll')}</th><th>${l('状态', 'Status')}</th><th>${l('答卷', 'Responses')}</th><th><span class="sr">${l('查看', 'View')}</span></th></tr></thead><tbody>${rows}</tbody></table></div>` :
+      `<div class="empty">${filtersActive ? l('没有匹配的问卷', 'No matching polls') : l('还没有问卷', 'No polls yet')}<a class="text-btn" href="${url(filtersActive ? '/admin' : '/admin/new', loc)}">${filtersActive ? l('清除筛选', 'Clear filters') : l('创建第一份问卷', 'Create your first poll')}</a></div>`}
+    <nav class="pager" aria-label="${l('问卷分页', 'Poll pages')}"><span>${page.count} ${l('份问卷', page.count === 1 ? 'poll' : 'polls')} · ${page.page} / ${page.pages}</span><div>${pager(page.page - 1, l('上一页', 'Previous'))}${pager(page.page + 1, l('下一页', 'Next'))}</div></nav></section>`;
+}
+
+export function detailHtml(loc: Locale, poll: PollRow, tab: ReportTab, content: string, message?: string) {
+  const l = words(loc);
+  const sections: [ReportTab, string][] = [['results', l('结果', 'Results')], ['audience', l('受众', 'Audience')], ['distribution', l('分发', 'Distribution')], ['settings', l('设置', 'Settings')]];
+  return `${back(loc)}<div class="title-row"><div class="heading"><h1>${esc(pick(loc, poll.title, poll.title_en))}</h1></div><a class="text-btn" href="${url('/p/' + poll.id, loc)}">${l('查看公开页', 'Open public poll')} ↗</a></div>
+    <div class="meta">${statusBadge(poll, loc)}<span>${poll.visibility === 'listed' ? l('已收录', 'Listed') : l('未收录', 'Unlisted')}</span><span>ID · ${esc(poll.id)}</span>${poll.close_at ? `<span>${l('截止日期', 'Closes')} · ${fmtDate(poll.close_at, loc)}</span>` : ''}</div>
+    <nav class="tabs" aria-label="${l('问卷管理', 'Poll management')}">${sections.map(([k, label]) => `<a href="${url(reportPath(poll.id, k), loc)}"${tab === k ? ' class="current" aria-current="page"' : ''}>${label}</a>`).join('')}</nav>${notice(message, loc)}${content}`;
+}
+
+export const dateValue = (timestamp: number | null) => timestamp && Number.isSafeInteger(timestamp) && Math.abs(timestamp) <= MAX_DATE_SECONDS
+  ? new Date(timestamp * 1000).toISOString().slice(0, 10) : '';
+
+export function settingsHtml(loc: Locale, p: PollRow, reg: Registry) {
+  const l = words(loc), base = '/admin/polls/' + p.id;
+  const checks = (kind: 'apps' | 'channels', title: string) => {
+    const selected = tags(p[kind]), list = [...reg[kind]];
+    for (const slug of selected) if (!list.some(x => x.slug === slug)) list.push({ slug, name: slug });
+    return `<fieldset class="ws-checks"><legend>${title}</legend><div class="tagset">${list.map(x => `<label class="tag"><input type="checkbox" name="${kind}" value="${esc(x.slug)}"${selected.includes(x.slug) ? ' checked' : ''}>${esc(x.name)}</label>`).join('') || `<span class="hint">${l('暂无标签', 'No tags yet')}</span>`}</div></fieldset>`;
+  };
+  const open = p.status === 'open' && !isClosed(p), expired = !!p.close_at && p.close_at <= Math.floor(Date.now() / 1000);
+  return `<form method="post" action="${url(base + '/meta', loc)}">${hidden('formVersion', '2')}<section class="panel"><h2>${l('发布与显示', 'Publishing and appearance')}</h2>
+    ${field(l('英文标题', 'English title'), `<input name="titleEn" value="${esc(p.title_en)}" maxlength="80">`)}
+    <div class="two-fields">${field(l('问卷强调色', 'Poll accent'), `<input name="accent" type="color" value="${esc(p.accent || '#f8c91c')}">`)}
+    ${field(l('截止日期（UTC 当日结束）', 'Closing date (end of day, UTC)'), `<input type="date" name="deadline" value="${dateValue(p.close_at)}">`)}</div>
+    <label class="checkline"><input type="checkbox" name="listed" value="1"${p.visibility === 'listed' ? ' checked' : ''}>${l('收录到问卷广场', 'List on Explore')}</label></section>
+    <section class="panel"><h2>${l('应用与渠道', 'Apps and channels')}</h2>${checks('apps', l('应用', 'Apps'))}${checks('channels', l('渠道', 'Channels'))}
+    ${field(l('统计维度白名单', 'Allowed analytics dimensions'), `<input name="extraKeys" value="${esc(p.extra_keys)}" maxlength="263" placeholder="src, app_ver" spellcheck="false">`)}
+    <p class="field-note">${l('用逗号分隔，最多 8 个。请仅使用匿名分类标签。', 'Separate up to 8 keys with commas. Use anonymous categories.')}</p>
+    <a class="text-btn" href="${url('/admin/registry', loc)}">${l('维护标签', 'Manage tags')} →</a></section>
+    <button class="btn primary">${l('保存设置', 'Save settings')}</button></form>
+    <section class="panel lifecycle"><h2>${l('问卷管理', 'Poll lifecycle')}</h2>
+    <div class="ws-lifecycle"><form method="post" action="${url(base + (open ? '/close' : '/open'), loc)}" data-confirm="${l(open ? '确认截止收集答卷？' : '确认重新开放问卷？', open ? 'Close this poll to new responses?' : 'Reopen this poll to new responses?')}">
+    ${!open && expired ? field(l('新的截止日期（可留空，UTC）', 'New closing date (optional, UTC)'), '<input type="date" name="deadline">') : ''}
+    <button class="btn">${open ? l('截止收集', 'Close poll') : l('重新开放', 'Reopen poll')}</button></form>
+    <a class="btn" href="${url('/admin/new?copy=' + p.id, loc)}">${l('复制为新问卷', 'Duplicate poll')}</a>
+    <form method="post" action="${url(base + '/delete', loc)}" data-confirm="${esc(l('永久删除「' + p.title + '」及其所有答卷？此操作无法撤销。', 'Permanently delete “' + pick(loc, p.title, p.title_en) + '” and all its responses? This cannot be undone.'))}"><button class="btn danger">${l('删除问卷', 'Delete poll')}</button></form></div></section>`;
 }

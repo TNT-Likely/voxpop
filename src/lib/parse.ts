@@ -1,4 +1,4 @@
-import { clampInt, nowSec, parseOptionLines } from './util';
+import { clampInt, isMetricKey, MAX_DATE_SECONDS, nowSec, parseOptionLines } from './util';
 import type { DedupMode, PollInput, QuestionType, ResultPolicy } from '../types';
 
 export interface ParseOptions {
@@ -10,6 +10,7 @@ export interface ParseOptions {
 
 /** 应用/渠道标签规则：开源友好——任意小写标签，部署方自定义 */
 const TAG_RE = /^[a-z0-9_-]{1,32}$/;
+export const PUBLIC_DAILY_LIMIT = 5;
 
 function parseTags(raw: unknown): string {
   return (typeof raw === 'string' ? raw : '')
@@ -38,15 +39,18 @@ export function parsePollInput(
   const description = s(raw.description).trim().slice(0, 300);
   const descriptionEn = s(raw.descriptionEn).trim().slice(0, 300);
 
-  const dedupMode = (['device', 'ip', 'open'] as const).includes(s(raw.dedupMode) as DedupMode)
-    ? (s(raw.dedupMode) as DedupMode)
-    : 'device';
+  const dedupMode: DedupMode = 'device';
   const resultPolicy = (['always', 'after_vote', 'after_close'] as const).includes(s(raw.resultPolicy) as ResultPolicy)
     ? (s(raw.resultPolicy) as ResultPolicy)
     : 'after_vote';
 
   const closeInDays = raw.closeInDays == null ? null : clampInt(raw.closeInDays, 1, 365, 0);
-  const closeAt = closeInDays && closeInDays > 0 ? nowSec() + closeInDays * 86400 : null;
+  let closeAt = closeInDays && closeInDays > 0 ? nowSec() + closeInDays * 86400 : null;
+  if (raw.closeAt != null) {
+    const value = Number(raw.closeAt);
+    if (!Number.isSafeInteger(value) || value <= nowSec() || value > MAX_DATE_SECONDS) return { error: 'bad_deadline' };
+    closeAt = value;
+  }
 
   const accentRaw = s(raw.accent).trim().replace('#', '');
   const accent = /^[0-9a-fA-F]{6}$/.test(accentRaw) ? '#' + accentRaw.toLowerCase() : '';
@@ -55,7 +59,7 @@ export function parsePollInput(
     ? s(raw.extraKeys)
         .split(/[,，\s]+/)
         .filter(Boolean)
-        .filter((k) => /^[a-z0-9_]{1,32}$/.test(k))
+        .filter(isMetricKey)
         .slice(0, 8)
         .join(',')
     : '';
@@ -81,10 +85,23 @@ export function parsePollInput(
     const maxChoices = type === 'multi' ? clampInt(q.maxChoices, 2, 50, 3) : 1;
     const maxLen = type === 'text' ? clampInt(q.maxLen, 1, 500, 200) : 0;
     let parsedOptions: { label: string; depth: number }[] = [];
+    let parsedOptionsEn: string[] = [];
     if (type !== 'text') {
-      parsedOptions = parseOptionLines(s(q.optionsText));
+      // Structured options keep missing translations aligned. Older clients send indented lines.
+      if (Array.isArray(q.options)) {
+        for (const item of q.options) {
+          if (!item || typeof item !== 'object') return { error: 'bad_question' };
+          const label = s(item.label).trim(), depth = Number(item.depth ?? 0);
+          if (!label || label.length > 240 || s(item.labelEn).length > 240) return { error: 'bad_question' };
+          if (!Number.isInteger(depth) || depth < 0 || depth > (parsedOptions.at(-1)?.depth ?? -1) + 1) return { error: 'bad_indent' };
+          parsedOptions.push({ label, depth });
+          parsedOptionsEn.push(s(item.labelEn).trim());
+        }
+      } else {
+        parsedOptions = parseOptionLines(s(q.optionsText));
+      }
       if (parsedOptions.length < 2) return { error: 'options_too_few' };
-      if (parsedOptions.length > 200) return { error: 'options_too_few' };
+      if (parsedOptions.length > 200) return { error: 'options_too_many' };
       if (type !== 'cascade' && parsedOptions.some((o) => o.depth > 0)) {
         return { error: 'bad_indent' };
       }
@@ -92,8 +109,7 @@ export function parsePollInput(
     }
     // 英文选项：行数与层级结构必须与中文一致（逐行对齐），留空 = 未翻译
     const optionsTextEn = s(q.optionsTextEn).trim();
-    let parsedOptionsEn: string[] = [];
-    if (type !== 'text' && optionsTextEn) {
+    if (type !== 'text' && !Array.isArray(q.options) && optionsTextEn) {
       const enParsed = parseOptionLines(optionsTextEn);
       if (enParsed.length !== parsedOptions.length) return { error: 'en_mismatch' };
       for (let i = 0; i < enParsed.length; i++) {

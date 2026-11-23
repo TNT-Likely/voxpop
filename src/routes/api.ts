@@ -1,17 +1,23 @@
 import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { Env } from '../types';
-import { cleanDim, clampInt, hmacHex, isClosed } from '../lib/util';
+import { clampInt, creationId, hmacHex, isClosed, isMetricKey, isMetricValue } from '../lib/util';
 import {
   buildResults, countRecentByCreator, createPoll, getOptionsByQuestionIds, getPoll, getQuestions,
   hasResponded, insertEvent, listForAppFeed, respondToPoll,
 } from '../lib/db';
 import { ensureVid, voterHash } from '../lib/identity';
-import { verifyTurnstile } from '../lib/turnstile';
+import { challengeError } from '../lib/turnstile';
 import { validateAnswers } from '../lib/validate';
-import { parsePollInput } from '../lib/parse';
+import { parsePollInput, PUBLIC_DAILY_LIMIT } from '../lib/parse';
+import { localeOf, localPath } from '../lib/locale';
+import { pick } from '../lib/db';
 
 export const api = new Hono<{ Bindings: Env }>();
+const uuid = (v: unknown) => typeof v === 'string' && /^[a-f0-9-]{36}$/i.test(v) ? v : '';
+const dimension = (value: unknown, choices: string[]) => typeof value === 'string' && choices.includes(value) ? value : '';
+const browsers = ['Safari','Chrome','Firefox','Edge','Opera','IE','Other'];
+const systems = ['Android','iOS','Windows','macOS','Linux','Other'];
 
 api.get('/api/health', (c) =>
   c.json({ ok: true, name: 'voxpop', version: '0.2.0', ts: Date.now() })
@@ -22,15 +28,19 @@ api.get('/api/polls/:id/results', async (c) => {
   const poll = await getPoll(c.env.DB, c.req.param('id'));
   if (!poll || poll.status === 'draft') return c.json({ error: 'poll_not_found' }, 404);
   const closed = isClosed(poll);
+  const locale = localeOf(c, false);
+  const cacheKey = new Request(new URL(localPath(c.req.path, locale), c.req.url));
   // 实时可见或已截止的策略下结果对所有人相同 → 可安全共享缓存
   const cacheable = poll.result_policy === 'always' || closed;
   const cache = caches.default;
   if (cacheable) {
     try {
-      const hit = await cache.match(new Request(c.req.url));
+      const hit = await cache.match(cacheKey);
       if (hit) {
         const res = new Response(hit.body, hit);
         res.headers.set('X-Cache', 'HIT');
+        res.headers.set('Vary', 'Cookie, Accept-Language');
+        if(c.req.query('lang')!==locale)res.headers.set('Cache-Control','private, no-store');
         return res;
       }
     } catch {
@@ -42,20 +52,24 @@ api.get('/api/polls/:id/results', async (c) => {
     allowed = true;
   } else if (poll.result_policy === 'after_vote') {
     const vid = getCookie(c, 'vp_vid');
-    const ip = c.req.header('CF-Connecting-IP') ?? '';
+    const ip = c.req.header('CF-Connecting-IP') ?? '0.0.0.0';
     const ua = c.req.header('User-Agent') ?? '';
     allowed = await hasResponded(c.env.DB, poll.id, await voterHash(c.env, poll, vid ?? '', ip, ua));
   }
-  if (!allowed) return c.json({ error: 'results_hidden' }, 403);
-  const res = c.json(await buildResults(c.env.DB, poll, false), {
+  if (!allowed) return c.json({ error: 'results_hidden' }, { status: 403, headers: { 'Cache-Control': 'private, no-store' } });
+  const res = c.json(await buildResults(c.env.DB, poll, false, locale), {
     headers: {
       'Access-Control-Allow-Origin': '*',
-      ...(cacheable ? { 'Cache-Control': 'public, max-age=60' } : {}),
+      'Cache-Control': cacheable && c.req.query('lang') === locale ? 'public, max-age=60' : 'private, no-store',
+      'Vary': 'Cookie, Accept-Language',
     },
   });
   if (cacheable) {
     try {
-      c.executionCtx.waitUntil(cache.put(new Request(c.req.url), res.clone()));
+      const shared = new Response(res.clone().body, res);
+      shared.headers.set('Cache-Control','public, max-age=60');
+      shared.headers.delete('Vary');
+      c.executionCtx.waitUntil(cache.put(cacheKey, shared));
     } catch {
       // 缓存写入失败不影响响应
     }
@@ -84,12 +98,8 @@ api.post('/api/polls/:id/respond', async (c) => {
   }>().catch(() => null);
   if (!body) return c.json({ error: 'bad_request' }, 400);
 
-  if (c.env.TURNSTILE_SECRET_KEY) {
-    const token = typeof body.turnstileToken === 'string' ? body.turnstileToken : '';
-    if (!(await verifyTurnstile(c.env.TURNSTILE_SECRET_KEY, token, ip))) {
-      return c.json({ error: 'captcha_failed' }, 400);
-    }
-  }
+  const challenge = await challengeError(c.env, body.turnstileToken, ip);
+  if (challenge) return c.json({ error: challenge }, challenge === 'captcha_unavailable' ? 503 : 400);
 
   const questions = await getQuestions(c.env.DB, poll.id);
   const optionsMap = await getOptionsByQuestionIds(c.env.DB, questions.map((q) => q.id));
@@ -105,27 +115,26 @@ api.post('/api/polls/:id/respond', async (c) => {
   const dimsRaw = (body.dims ?? {}) as Record<string, unknown>;
   // 语言维度 = 呈现给用户的问卷语言版本：页面渲染 locale 随提交回传；
   // 缺省回退界面语言 Cookie（不使用浏览器语言——那是访客画像，不是呈现口径）
-  const pageLocale = typeof body.lang === 'string' && /^[a-z]{2}$/i.test(body.lang)
-    ? body.lang.toLowerCase()
-    : '';
-  const cookieLang = getCookie(c, 'vp_lang');
-  const lang = pageLocale || (cookieLang === 'en' || cookieLang === 'zh' ? cookieLang : '');
+  const lang = body.lang === 'en' || body.lang === 'zh' ? body.lang : localeOf(c, false);
   const dims = {
     country: c.req.header('CF-IPCountry') ?? '',
     device: ['desktop', 'mobile', 'tablet'].includes(String(dimsRaw.device)) ? String(dimsRaw.device) : '',
-    browser: cleanDim(dimsRaw.browser),
-    os: cleanDim(dimsRaw.os),
+    browser: dimension(dimsRaw.browser,browsers),
+    os: dimension(dimsRaw.os,systems),
     lang,
   };
-  const sessionId = typeof body.sessionId === 'string' ? body.sessionId.slice(0, 40) : '';
+  const sessionId = uuid(body.sessionId);
 
   const result = await respondToPoll(c.env.DB, poll, vh, vid, dims, parsed.answers, sessionId);
-  if (!result.ok) return c.json({ error: result.reason }, 409);
+  if (!result.ok) return c.json({ error: result.reason, receipt: result.receipt }, {
+    status: result.reason === 'poll_closed' ? 403 : 409,
+    headers: { 'Cache-Control': 'private, no-store' },
+  });
 
   // 结果按策略返回：截止后/投后可见策略在提交成功时都返回，截止后可见策略仅在截止后返回
   const includeResults = poll.result_policy !== 'after_close' || isClosed(poll);
-  const results = includeResults ? await buildResults(c.env.DB, poll, false) : null;
-  return c.json({ ok: true, results });
+  const results = includeResults ? await buildResults(c.env.DB, poll, false, lang, {questions, optionsMap}) : null;
+  return c.json({ ok: true, receipt: result.receipt, results }, {headers: {'Cache-Control':'private, no-store'}});
 });
 
 // 埋点上报（仅 pageview；respond 事件由服务端在提交时写入）
@@ -156,9 +165,9 @@ api.post('/api/t', async (c) => {
     if (poll && poll.extra_keys) {
       const allow = new Set(poll.extra_keys.split(',').map((s) => s.trim()).filter(Boolean));
       const src = (b.extra ?? {}) as Record<string, unknown>;
-      const obj: Record<string, string> = {};
+      const obj: Record<string, string> = Object.create(null);
       for (const [k, v] of Object.entries(src)) {
-        if (allow.has(k) && typeof v === 'string' && v.length > 0) obj[k] = v.slice(0, 64);
+        if (allow.has(k) && isMetricKey(k) && isMetricValue(v)) obj[k] = v;
       }
       extra = JSON.stringify(obj);
     }
@@ -168,7 +177,8 @@ api.post('/api/t', async (c) => {
   let refHost = '';
   if (ref) {
     try {
-      refHost = new URL(ref).hostname.slice(0, 100);
+      const host = new URL(ref).hostname;
+      if (/^[a-z0-9.-]+$/i.test(host) && !/^[0-9.]+$/.test(host)) refHost = host.slice(0,100);
     } catch {
       // 非法 referrer 置空
     }
@@ -178,15 +188,15 @@ api.post('/api/t', async (c) => {
   await insertEvent(c.env.DB, {
     type: 'pageview',
     pollId,
-    path: typeof b.path === 'string' ? b.path.slice(0, 120) : '',
-    visitorId: typeof b.visitor_id === 'string' ? b.visitor_id.slice(0, 40) : '',
-    sessionId: typeof b.session_id === 'string' ? b.session_id.slice(0, 40) : '',
+    path: typeof b.path === 'string' && /^\/(?:|new|guide|privacy|admin(?:\/(?:new|registry|p\/[a-z0-9]{1,16}))?|(?:embed|p)\/[a-z0-9]{1,16}(?:\/(?:published|results|share))?)$/.test(b.path) ? b.path : '',
+    visitorId: uuid(getCookie(c,'vp_vid') || b.visitor_id),
+    sessionId: uuid(b.session_id),
     country: c.req.header('CF-IPCountry') ?? '',
     device: ['desktop', 'mobile', 'tablet'].includes(String(dims.device)) ? String(dims.device) : '',
-    browser: cleanDim(dims.browser),
-    os: cleanDim(dims.os),
-    lang: typeof b.lang === 'string' ? b.lang.slice(0, 12) : '',
-    screen: typeof b.screen === 'string' ? b.screen.slice(0, 12) : '',
+    browser: dimension(dims.browser,browsers),
+    os: dimension(dims.os,systems),
+    lang: typeof b.lang === 'string' && /^(en|zh)(?:-[a-z]{2,4})?$/i.test(b.lang) ? b.lang : '',
+    screen: typeof b.screen === 'string' && /^\d{1,5}x\d{1,5}$/.test(b.screen) ? b.screen : '',
     referrer: refHost,
     extra,
   });
@@ -194,8 +204,6 @@ api.post('/api/t', async (c) => {
 });
 
 // 自助建票：Turnstile + 每 IP 每日限额 + 默认不收录（unlisted）
-const PUBLIC_DAILY_LIMIT = 5;
-
 api.post('/api/public/polls', async (c) => {
   const ip = c.req.header('CF-Connecting-IP') ?? '0.0.0.0';
   if (c.env.RL) {
@@ -209,15 +217,13 @@ api.post('/api/public/polls', async (c) => {
 
   const body = await c.req.json<Record<string, unknown>>().catch(() => null);
   if (!body) return c.json({ error: 'bad_request' }, 400);
-
-  if (c.env.TURNSTILE_SECRET_KEY) {
-    const token = typeof body.turnstileToken === 'string' ? body.turnstileToken : '';
-    if (!(await verifyTurnstile(c.env.TURNSTILE_SECRET_KEY, token, ip))) {
-      return c.json({ error: 'captcha_failed' }, 400);
-    }
-  }
-
   const creatorHash = await hmacHex(c.env.SERVER_SALT, 'creator|' + ip);
+  const retryId=await creationId(c.env.SERVER_SALT,creatorHash,body.requestId);
+  if(retryId && await getPoll(c.env.DB,retryId))return c.json({ok:true,id:retryId});
+
+  const challenge = await challengeError(c.env, body.turnstileToken, ip);
+  if (challenge) return c.json({ error: challenge }, challenge === 'captcha_unavailable' ? 503 : 400);
+
   if ((await countRecentByCreator(c.env.DB, creatorHash)) >= PUBLIC_DAILY_LIMIT) {
     return c.json({ error: 'daily_limit' }, 429);
   }
@@ -226,12 +232,18 @@ api.post('/api/public/polls', async (c) => {
   if (parsed.error || !parsed.input) return c.json({ error: parsed.error ?? 'bad_request' }, 400);
   parsed.input.visibility = 'unlisted';
   parsed.input.creatorHash = creatorHash;
+  parsed.input.apps = '';
+  parsed.input.channels = '';
 
   try {
-    const id = await createPoll(c.env.DB, parsed.input);
+    const id = await createPoll(c.env.DB, parsed.input, retryId);
     return c.json({ ok: true, id });
-  } catch {
-    return c.json({ error: 'level_too_deep' }, 400);
+  } catch (error) {
+    if(retryId && await getPoll(c.env.DB,retryId))return c.json({ok:true,id:retryId});
+    if (String(error).includes('public_daily_limit') || await countRecentByCreator(c.env.DB, creatorHash) >= PUBLIC_DAILY_LIMIT) {
+      return c.json({ error: 'daily_limit' }, 429);
+    }
+    throw error;
   }
 });
 
@@ -246,22 +258,24 @@ api.get('/api/app/polls', async (c) => {
   const limit = clampInt(c.req.query('limit'), 1, 50, 10);
   const offset = clampInt(c.req.query('offset'), 0, 100000, 0);
   const rows = await listForAppFeed(c.env.DB, app, channel, limit, offset);
+  const locale = localeOf(c, false);
   const origin = new URL(c.req.url).origin;
   const polls = rows.map((p) => {
-    let url = `${origin}/p/${p.id}?src=app`;
+    let url = `${origin}/p/${p.id}?src=app&lang=${locale}`;
     if (app) url += '&app=' + encodeURIComponent(app);
     if (channel) url += '&channel=' + encodeURIComponent(channel);
     if (p.accent) url += '&accent=' + p.accent.replace('#', '');
     return {
       id: p.id,
-      title: p.title,
-      description: p.description,
+      title: pick(locale, p.title, p.title_en),
+      description: pick(locale, p.description, p.description_en),
       url,
       closeAt: p.close_at ?? undefined,
       accent: p.accent || undefined,
     };
   });
   c.header('Access-Control-Allow-Origin', '*');
-  c.header('Cache-Control', 'public, max-age=60');
+  c.header('Cache-Control', c.req.query('lang') === locale ? 'public, max-age=60' : 'private, no-store');
+  c.header('Vary', 'Accept-Language, Cookie');
   return c.json({ app: app || undefined, channel: channel || undefined, polls });
 });

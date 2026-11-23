@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { Env, PollRow } from '../types';
-import { creationId, hmacHex, isMetricKey, MAX_DATE_SECONDS, nowSec } from '../lib/util';
+import { creationId, hmacHex, isAppTag, isMetricKey, MAX_DATE_SECONDS, nowSec } from '../lib/util';
 import { layout, notFoundBody, words } from '../lib/html';
 import { t, type Locale } from '../lib/i18n';
 import { localPath, localeOf } from '../lib/locale';
@@ -9,8 +9,8 @@ import { parsePollInput } from '../lib/parse';
 import { runDailyRollup } from '../lib/cron';
 import {
   addRegistry, adminListPolls, buildResults, createPoll, dashboardStats, deletePoll, deleteRegistry,
-  exportPoll, exportPollCsv, getBreakdown, getCrossAnalysis, getDailySeries, getOptionsByQuestionIds,
-  getPoll, getPollPageviews, getQuestions, listForAppFeed, listRegistry, pick, setPollStatus, setPollVisibility,
+  exportPoll, exportPollCsv, getAppSourceCounts, getBreakdown, getCrossAnalysis, getDailySeries, getOptionsByQuestionIds,
+  getPoll, getPollPageviews, getQuestions, listRegistry, pick, setPollStatus, setPollVisibility,
 } from '../lib/db';
 import { curPath, editorPage } from './pages';
 import { dashboardHtml, dateValue, detailHtml, loginFormRaw, registryHtml, reportPath, settingsHtml, tags, type ReportTab } from './admin-views';
@@ -20,8 +20,6 @@ type AdminEnv = { Bindings: Env };
 type AdminContext = Context<AdminEnv>;
 export const admin = new Hono<AdminEnv>();
 const assets = '<link rel="stylesheet" href="/assets/workspace.css"><script defer src="/assets/admin-results.js"></script>';
-const invalidSlug = /[^a-z0-9_-]/;
-const validTag = (s: string) => s.length > 0 && s.length <= 32 && !invalidSlug.test(s);
 const isKind = (s: string): s is 'app' | 'channel' => s === 'app' || s === 'channel';
 
 async function makeAdminToken(salt: string) {
@@ -90,7 +88,7 @@ admin.get('/admin', async c => {
     search: (q.search || '').trim().slice(0, 100),
     status: ['open', 'closed', 'expired'].includes(q.status) ? q.status : '',
     visibility: ['listed', 'unlisted'].includes(q.visibility) ? q.visibility : '',
-    app: validTag(q.app || '') ? q.app : '', channel: validTag(q.channel || '') ? q.channel : '',
+    app: isAppTag(q.app) ? q.app : '', channel: isAppTag(q.channel) ? q.channel : '',
     page: Number.isSafeInteger(page) && page > 0 ? page : 1,
   };
   const [result, stats, lists] = await Promise.all([adminListPolls(db, filters), dashboardStats(db), registry(db, loc)]);
@@ -157,13 +155,13 @@ admin.get('/admin/registry', async c => {
 admin.post('/admin/registry/add', async c => {
   const form = await c.req.parseBody(), kind = String(form.kind || '');
   const slug = String(form.slug || '').trim().toLowerCase(), name = String(form.name || '').trim();
-  if (!isKind(kind) || !validTag(slug) || !name || name.length > 32) return redirect(c, '/admin/registry', 'invalid_tag');
+  if (!isKind(kind) || !isAppTag(slug) || !name || name.length > 32) return redirect(c, '/admin/registry', 'invalid_tag');
   await addRegistry(c.env.DB, kind, slug, name);
   return redirect(c, '/admin/registry', 'tag_saved');
 });
 admin.post('/admin/registry/delete', async c => {
   const form = await c.req.parseBody(), kind = String(form.kind || ''), slug = String(form.slug || '').trim().toLowerCase();
-  if (!isKind(kind) || !validTag(slug)) return redirect(c, '/admin/registry', 'invalid_tag');
+  if (!isKind(kind) || !isAppTag(slug)) return redirect(c, '/admin/registry', 'invalid_tag');
   try { await deleteRegistry(c.env.DB, kind, slug); }
   catch (e) {
     if (e instanceof Error && e.message === 'tag_in_use') return redirect(c, '/admin/registry', 'tag_in_use');
@@ -228,7 +226,7 @@ admin.post('/admin/polls/:id/meta', async c => {
   const poll = await getPoll(db, id);
   if (!poll) return missing(c);
   const title = String(form.titleEn || '').trim(), accent = String(form.accent || '').trim().replace(/^#/, '').toLowerCase();
-  const apps = parseList(form.apps, validTag), channels = parseList(form.channels, validTag);
+  const apps = parseList(form.apps, isAppTag), channels = parseList(form.channels, isAppTag);
   const keys = 'extraKeys' in form ? parseList(form.extraKeys, isMetricKey) : poll.extra_keys;
   if (keys === null || apps === null || channels === null || title.length > 80 || (accent && !/^[0-9a-f]{6}$/.test(accent))) return redirect(c, path, 'invalid_settings');
   const deadline = readDeadline(form, poll.close_at);
@@ -272,14 +270,19 @@ admin.get('/admin/p/:id', async c => {
     }
     case 'audience': {
       const compare = param.get('compare') === 'lang' ? 'lang' : 'device';
-      const [breakdown, cross] = await Promise.all([getBreakdown(db, p.id), getCrossAnalysis(db, p, loc, compare)]);
-      content = audienceHtml(loc, p, breakdown, cross, param);
+      const [breakdown, cross, sources, reg] = await Promise.all([
+        getBreakdown(db, p.id), getCrossAnalysis(db, p, loc, compare), getAppSourceCounts(db, p.id), registry(db, loc),
+      ]);
+      content = audienceHtml(loc, p, breakdown, cross, param, sources, reg);
       break;
     }
     case 'distribution': {
-      const app = param.get('app') || '', channel = param.get('channel') || '';
-      const [reg, matches] = await Promise.all([registry(db, loc), listForAppFeed(db, app, channel, 1, 0, p.id)]);
-      content = distributionHtml(loc, p, reg, new URL(c.req.url).origin, app, channel, matches.length > 0);
+      const reg = await registry(db, loc);
+      const selectedApp = param.get('app');
+      const app = selectedApp === '' || isAppTag(selectedApp) ? selectedApp : tags(p.apps)[0] ?? reg.apps[0]?.slug ?? '';
+      const selectedChannel = param.get('channel');
+      const channel = isAppTag(selectedChannel) ? selectedChannel : '';
+      content = distributionHtml(loc, p, reg, new URL(c.req.url).origin, app, channel);
       break;
     }
     case 'settings': content = settingsHtml(loc, p, await registry(db, loc)); break;

@@ -70,8 +70,12 @@ it.each([1, 8])('upgrades a manual installation through migration %i without rew
     if (count === 8) await query("DELETE FROM registry WHERE kind='channel' AND slug='ipa'");
     await upgrade();
     expect((await query('SELECT name FROM d1_migrations ORDER BY name')).map(row => row.name)).toEqual(files);
-    expect(await query('SELECT title,title_en FROM polls')).toEqual([{ title: '旧问卷', title_en: '' }]);
-    expect(await query('SELECT id,lang FROM responses')).toEqual([{ id: 'r', lang: '' }]);
+    expect(await query('SELECT title,title_en,owner_browser_hash,owner_link_nonce FROM polls')).toEqual([
+      { title: '旧问卷', title_en: '', owner_browser_hash: '', owner_link_nonce: '' },
+    ]);
+    expect(await query('SELECT id,lang,source_app,source_channel FROM responses')).toEqual([
+      { id: 'r', lang: '', source_app: '', source_channel: '' },
+    ]);
     expect(await query("SELECT slug FROM registry WHERE kind='channel' AND slug='ipa'"))
       .toEqual(count === 8 ? [] : [{ slug: 'ipa' }]);
   });

@@ -679,6 +679,13 @@ html[data-theme='dark'] #app .signal i {
 .progress-row b {
   color: var(--ink);
 }
+.ballot-draft {
+  justify-content: space-between;
+  margin: -7px 0 12px;
+}
+.management-links {
+  margin-top: 14px;
+}
 progress {
   accent-color: var(--accent);
   width: 88px;

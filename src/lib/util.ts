@@ -66,6 +66,10 @@ export function isMetricValue(value: unknown): value is string {
     !/^(?:\d{1,3}\.){3}\d{1,3}$|^\d{7,}$/.test(value);
 }
 
+export function isAppTag(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9_-]{1,32}$/.test(value);
+}
+
 export function clampInt(v: unknown, min: number, max: number, dflt: number): number {
   const n = typeof v === 'number' ? Math.floor(v) : parseInt(String(v ?? ''), 10);
   if (Number.isNaN(n)) return dflt;

@@ -1,4 +1,4 @@
-import { clampInt, isMetricKey, MAX_DATE_SECONDS, nowSec, parseOptionLines } from './util';
+import { clampInt, isAppTag, isMetricKey, MAX_DATE_SECONDS, nowSec, parseOptionLines } from './util';
 import type { DedupMode, PollInput, QuestionType, ResultPolicy } from '../types';
 
 export interface ParseOptions {
@@ -9,7 +9,6 @@ export interface ParseOptions {
 }
 
 /** 应用/渠道标签规则：开源友好——任意小写标签，部署方自定义 */
-const TAG_RE = /^[a-z0-9_-]{1,32}$/;
 export const PUBLIC_DAILY_LIMIT = 5;
 
 function parseTags(raw: unknown): string {
@@ -17,7 +16,7 @@ function parseTags(raw: unknown): string {
     .split(/[,，\s]+/)
     .filter(Boolean)
     .map((tag) => tag.toLowerCase())
-    .filter((tag) => TAG_RE.test(tag))
+    .filter(isAppTag)
     .filter((tag, i, arr) => arr.indexOf(tag) === i)
     .slice(0, 8)
     .join(',');

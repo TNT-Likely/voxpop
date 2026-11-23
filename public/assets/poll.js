@@ -7,15 +7,74 @@
     version = 0,
     refreshId = 0,
     switchingLanguage = false;
-  const values = {},
+  const values = Object.create(null),
     formState = {};
+  const draftKey = 'voxpop:ballot:v1:' + data.id;
+  let draftAvailable = !data.preview, draftRestored = false;
   let auto = false;
   try {
     auto = localStorage.getItem('vp_ar') === '1';
   } catch {}
 
+  function saveDraft() {
+    draftRestored = false;
+    if (!draftAvailable) return false;
+    try {
+      if (Object.values(values).some((value) => value?.length > 0)) {
+        sessionStorage.setItem(draftKey, JSON.stringify(values));
+      } else {
+        sessionStorage.removeItem(draftKey);
+      }
+    } catch {
+      draftAvailable = false;
+    }
+    return draftAvailable;
+  }
+  function restoreDraft() {
+    if (!draftAvailable || data.receipt || data.closed) return;
+    let saved;
+    try {
+      saved = sessionStorage.getItem(draftKey);
+    } catch {
+      draftAvailable = false;
+      return;
+    }
+    try {
+      const previous = JSON.parse(saved);
+      if (!previous || typeof previous !== 'object') return;
+      for (const question of data.questions) {
+        const value = previous[question.id];
+        if (question.type === 'text' && typeof value === 'string' && value) {
+          values[question.id] = value.slice(0, question.maxLen);
+        } else if (question.type === 'multi' && Array.isArray(value)) {
+          const ids = new Set(question.options.map((option) => option.id));
+          const selected = [...new Set(value.filter((id) => ids.has(id)))].slice(0, question.maxChoices);
+          if (selected.length) values[question.id] = selected;
+        } else if (question.options.some((option) => option.id === value)) {
+          values[question.id] = value;
+        }
+      }
+      draftRestored = Object.keys(values).length > 0;
+    } catch {
+      clearDraft();
+    }
+  }
+  function clearDraft() {
+    if (data.preview) return;
+    for (const id of Object.keys(values)) delete values[id];
+    formState.invalid?.clear();
+    delete formState.feedback;
+    draftRestored = false;
+    try {
+      sessionStorage.removeItem(draftKey);
+    } catch {
+      draftAvailable = false;
+    }
+  }
+
   function rememberReceipt(receipt) {
     data.receipt = receipt;
+    clearDraft();
     if (data.preview || data.dedup === 'open') return;
     try {
       localStorage.setItem('vp_voted_' + data.id, typeof receipt === 'string' ? receipt : '1');
@@ -128,6 +187,7 @@
           answers,
           lang: data.locale,
           dims: VoxUI.detectDims(),
+          source: VoxUI.appSource(data.extraKeys),
           turnstileToken: token,
           sessionId: VoxUI.sessionId(),
         }),
@@ -137,6 +197,7 @@
       throw failure();
     }
     if (reply.error === 'poll_closed') {
+      clearDraft();
       location.reload();
       return;
     }
@@ -175,6 +236,7 @@
     const root = document.getElementById('vp-root'),
       locked = !!data.receipt || data.closed;
     let html = '';
+    if (locked) clearDraft();
     if (locked)
       html += `<section class="panel receipt"><span class="seal" aria-hidden="true">${data.receipt ? '✓' : '◷'}</span><div><h2 tabindex="-1">${data.receipt ? text('你的答卷已收录', 'Your response is in') : T('statusClosed')}</h2><p>${typeof data.receipt === 'string' ? text('答卷编号 ', 'Response ') + esc(data.receipt) : T(data.receipt ? 'alreadySubmitted' : 'closedBanner')}</p></div></section>`;
     if (!locked && data.view !== 'results') html += '<div id="poll-form"></div>';
@@ -192,6 +254,17 @@
         onSubmit: submit,
         preview: data.preview,
         state: formState,
+        draft: data.preview ? undefined : {
+          available: draftAvailable,
+          restored: draftRestored,
+          save: saveDraft,
+          clear() {
+            clearDraft();
+            render();
+            root.querySelector('.poll-form :is(input, select, textarea)')?.focus({ preventScroll: true });
+            info(text('暂存答案已清除。', 'Draft answers cleared.'), root);
+          },
+        },
       });
     const resultLink = document.querySelector('[data-results-link]');
     if (resultLink) resultLink.hidden = !data.results;
@@ -246,5 +319,6 @@
     }
   });
   restoreReceipt();
+  restoreDraft();
   render();
 })();

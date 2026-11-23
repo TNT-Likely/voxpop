@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
-import type { Env } from '../types';
-import { clampInt, creationId, hmacHex, isClosed, isMetricKey, isMetricValue } from '../lib/util';
+import type { AppSource, Env } from '../types';
+import { clampInt, creationId, hmacHex, isAppTag, isClosed, isMetricKey, isMetricValue } from '../lib/util';
 import {
   buildResults, countRecentByCreator, createPoll, getOptionsByQuestionIds, getPoll, getQuestions,
   hasResponded, insertEvent, listForAppFeed, respondToPoll,
@@ -12,12 +12,25 @@ import { validateAnswers } from '../lib/validate';
 import { parsePollInput, PUBLIC_DAILY_LIMIT } from '../lib/parse';
 import { localeOf, localPath } from '../lib/locale';
 import { pick } from '../lib/db';
+import { creatorBrowserHash } from '../lib/owner';
 
 export const api = new Hono<{ Bindings: Env }>();
 const uuid = (v: unknown) => typeof v === 'string' && /^[a-f0-9-]{36}$/i.test(v) ? v : '';
 const dimension = (value: unknown, choices: string[]) => typeof value === 'string' && choices.includes(value) ? value : '';
 const browsers = ['Safari','Chrome','Firefox','Edge','Opera','IE','Other'];
 const systems = ['Android','iOS','Windows','macOS','Linux','Other'];
+const unknownAppSource: AppSource = { app: '', channel: '' };
+
+function readAppSource(raw: unknown, allowedKeys = ''): AppSource {
+  if (!raw || typeof raw !== 'object') return unknownAppSource;
+  const { src, app, channel } = raw as Record<string, unknown>;
+  if (src !== 'app') return unknownAppSource;
+  const keys = allowedKeys.split(',').map(key => key.trim());
+  return {
+    app: keys.includes('app') && isAppTag(app) ? app : '',
+    channel: keys.includes('channel') && isAppTag(channel) ? channel : '',
+  };
+}
 
 api.get('/api/health', (c) =>
   c.json({ ok: true, name: 'voxpop', version: '0.2.0', ts: Date.now() })
@@ -95,6 +108,7 @@ api.post('/api/polls/:id/respond', async (c) => {
 
   const body = await c.req.json<{
     answers?: unknown; dims?: unknown; turnstileToken?: unknown; sessionId?: unknown; lang?: unknown;
+    source?: unknown;
   }>().catch(() => null);
   if (!body) return c.json({ error: 'bad_request' }, 400);
 
@@ -125,7 +139,8 @@ api.post('/api/polls/:id/respond', async (c) => {
   };
   const sessionId = uuid(body.sessionId);
 
-  const result = await respondToPoll(c.env.DB, poll, vh, vid, dims, parsed.answers, sessionId);
+  const source = readAppSource(body.source, poll.extra_keys);
+  const result = await respondToPoll(c.env.DB, poll, vh, vid, dims, parsed.answers, sessionId, source);
   if (!result.ok) return c.json({ error: result.reason, receipt: result.receipt }, {
     status: result.reason === 'poll_closed' ? 403 : 409,
     headers: { 'Cache-Control': 'private, no-store' },
@@ -159,10 +174,12 @@ api.post('/api/t', async (c) => {
   const pollId = /^[a-z0-9]{1,16}$/.test(pollIdRaw) ? pollIdRaw : '';
 
   let extra = '{}';
+  let source = unknownAppSource;
   if (pollId) {
     // 自定义维度走问卷白名单
     const poll = await getPoll(c.env.DB, pollId);
     if (poll && poll.extra_keys) {
+      source = readAppSource(b.source ?? b.extra, poll.extra_keys);
       const allow = new Set(poll.extra_keys.split(',').map((s) => s.trim()).filter(Boolean));
       const src = (b.extra ?? {}) as Record<string, unknown>;
       const obj: Record<string, string> = Object.create(null);
@@ -199,6 +216,7 @@ api.post('/api/t', async (c) => {
     screen: typeof b.screen === 'string' && /^\d{1,5}x\d{1,5}$/.test(b.screen) ? b.screen : '',
     referrer: refHost,
     extra,
+    source,
   });
   return c.body(null, 204);
 });
@@ -217,6 +235,11 @@ api.post('/api/public/polls', async (c) => {
 
   const body = await c.req.json<Record<string, unknown>>().catch(() => null);
   if (!body) return c.json({ error: 'bad_request' }, 400);
+  const managed = body.ownerManagement === true;
+  if (managed && c.req.header('Origin') !== new URL(c.req.url).origin)
+    return c.json({ error: 'forbidden' }, 403);
+  const ownerHash = managed ? await creatorBrowserHash(c) : '';
+  if (managed && !ownerHash) return c.json({ error: 'creator_cookies_required' }, 400);
   const creatorHash = await hmacHex(c.env.SERVER_SALT, 'creator|' + ip);
   const retryId=await creationId(c.env.SERVER_SALT,creatorHash,body.requestId);
   if(retryId && await getPoll(c.env.DB,retryId))return c.json({ok:true,id:retryId});
@@ -236,7 +259,7 @@ api.post('/api/public/polls', async (c) => {
   parsed.input.channels = '';
 
   try {
-    const id = await createPoll(c.env.DB, parsed.input, retryId);
+    const id = await createPoll(c.env.DB, parsed.input, retryId, ownerHash);
     return c.json({ ok: true, id });
   } catch (error) {
     if(retryId && await getPoll(c.env.DB,retryId))return c.json({ok:true,id:retryId});
@@ -252,7 +275,7 @@ api.post('/api/public/polls', async (c) => {
 api.get('/api/app/polls', async (c) => {
   const app = (c.req.query('app') ?? '').trim().toLowerCase();
   const channel = (c.req.query('channel') ?? '').trim().toLowerCase();
-  if ((app && !/^[a-z0-9_-]{1,32}$/.test(app)) || (channel && !/^[a-z0-9_-]{1,32}$/.test(channel))) {
+  if ((app && !isAppTag(app)) || (channel && !isAppTag(channel))) {
     return c.json({ error: 'bad_request' }, 400);
   }
   const limit = clampInt(c.req.query('limit'), 1, 50, 10);

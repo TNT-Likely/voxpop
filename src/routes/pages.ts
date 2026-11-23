@@ -17,6 +17,7 @@ import {
   type RegistryEntry
 } from '../lib/db';
 import { ensureVid, voterHash } from '../lib/identity';
+import { ensureCreatorBrowser, isOriginalCreator } from '../lib/owner';
 
 export const pages = new Hono<{ Bindings: Env }>();
 type PageContext = Context<{ Bindings: Env }>;
@@ -172,8 +173,12 @@ async function pollPage(c: PageContext, view: 'poll' | 'results' | 'embed' | 'sh
       .map((key) => key.trim())
       .filter(Boolean)
   };
+  const textNotice = p.owner_browser_hash && view !== 'results' && !closed && !receipt &&
+    questions.some((question) => question.type === 'text')
+    ? `<p class="notice">${t(loc, 'creatorTextNotice')}</p>`
+    : '';
   const body = `${embed ? '' : view === 'results' ? `<a class="back" href="${url()}">‹ ${l('返回问卷', 'Back to poll')}</a>` : `<a class="back" href="${localPath('/', loc)}">‹ ${l('问卷广场', 'Explore')}</a>`}<div class="heading"><h1>${esc(title)}</h1>${desc ? `<p>${esc(desc)}</p>` : ''}</div>
-  <div class="meta"><span class="status ${closed ? '' : 'open'}">${t(loc, closed ? 'statusClosed' : 'statusOpen')}</span><span>${questions.length} ${l('道题', questions.length === 1 ? 'question' : 'questions')}</span><span>${policy}</span>${p.close_at ? `<span>${t(loc, 'closingOn', { date: fmtDate(p.close_at, loc, true) })}</span>` : ''}</div><div id="vp-root"><noscript>${t(loc, 'needJs')}</noscript></div>
+  <div class="meta"><span class="status ${closed ? '' : 'open'}">${t(loc, closed ? 'statusClosed' : 'statusOpen')}</span><span>${questions.length} ${l('道题', questions.length === 1 ? 'question' : 'questions')}</span><span>${policy}</span>${p.close_at ? `<span>${t(loc, 'closingOn', { date: fmtDate(p.close_at, loc, true) })}</span>` : ''}</div>${textNotice}<div id="vp-root"><noscript>${t(loc, 'needJs')}</noscript></div>
   <div class="page-tail">${view === 'poll' ? `<a class="text-btn" data-results-link href="${url('/results')}"${visible ? '' : ' hidden'}>${l('结果页', 'Results page')}</a>` : ''}<a class="text-btn" href="${url(view === 'results' && visible ? '/share?poster=results' : '/share')}"${embed ? ' target="_blank" rel="noopener"' : ''}>${l('分享问卷', 'Share poll')}${embed ? ' ↗' : ''}</a></div><script id="vp-data" type="application/json">${jsonForScript(data)}</script>`;
   return c.html(
     layout({
@@ -199,10 +204,15 @@ pages.get('/p/:id/published', async (c) => {
   const loc = localeOf(c),
     l = words(loc),
     p = await getPoll(c.env.DB, c.req.param('id'));
+  c.header('Cache-Control', 'private, no-store');
   if (!p || p.status === 'draft')
     return c.html(layout({ locale: loc, title: '404', body: notFoundBody(loc), path: curPath(c) }), 404);
   const base = '/p/' + p.id;
-  const body = `<div class="heading"><h1>${l('问卷已发布', 'Your poll is published')}</h1></div><section class="panel"><div class="receipt"><span class="seal">✓</span><div><h2>${esc(pick(loc, p.title, p.title_en))}</h2><p>${p.visibility === 'listed' ? l('已收录到问卷广场', 'Listed on Explore') : l('持链接即可参与', 'Available by link')}</p></div></div><div class="form-tail"><a class="btn primary" href="${localPath(base, loc)}">${l('打开问卷', 'Open poll')}</a><a class="btn" href="${localPath(base + '/share', loc)}">${l('分享链接与海报', 'Share link and poster')}</a>${c.req.query('workspace') === '1' ? `<a class="btn" href="${esc(localPath('/admin/p/' + p.id + '?tab=distribution', loc))}">${l('分发设置', 'Distribution')}</a>` : ''}</div></section>`;
+  const manage = await isOriginalCreator(c, p);
+  const body = `<div class="heading"><h1>${l('问卷已发布', 'Your poll is published')}</h1></div><section class="panel"><div class="receipt"><span class="seal">✓</span><div><h2>${esc(pick(loc, p.title, p.title_en))}</h2><p>${p.visibility === 'listed' ? l('已收录到问卷广场', 'Listed on Explore') : l('持链接即可参与', 'Available by link')}</p></div></div><div class="form-tail"><a class="btn primary" href="${esc(localPath(base, loc))}">${l('打开问卷', 'Open poll')}</a><a class="btn" href="${esc(localPath(base + '/share', loc))}">${l('分享链接与海报', 'Share link and poster')}</a>
+  ${manage ? `<a class="btn" href="${esc(localPath('/manage/' + p.id, loc))}">${l('管理这份问卷', 'Manage this poll')}</a>` : ''}
+  ${c.req.query('workspace') === '1' ? `<a class="btn" href="${esc(localPath('/admin/p/' + p.id + '?tab=distribution', loc))}">${l('分发设置', 'Distribution')}</a>` : ''}</div>
+  ${manage ? `<p class="hint">${l('在管理页查看答卷，并复制私人管理链接留存。', 'Open the management page to view responses and save your private management link.')}</p>` : ''}</section>`;
   return c.html(
     layout({ locale: loc, title: l('问卷已发布', 'Poll published'), body, path: curPath(c), width: 'reader' })
   );
@@ -232,7 +242,9 @@ export function editorPage(c: PageContext, loc: Locale, registry?: RegistryLists
   );
 }
 pages.get('/new', (c) => {
+  c.header('Cache-Control', 'private, no-store');
   ensureVid(c);
+  ensureCreatorBrowser(c);
   return editorPage(c, localeOf(c));
 });
 
@@ -256,8 +268,8 @@ for (const page of ['guide', 'privacy'] as const) {
           [
             l('建卷与分享', 'Create and share'),
             l(
-              '选择模板，填写中文题目并补充英文翻译。预览试填后即可发布并下载二维码海报。',
-              'Choose a template, write the Chinese questions and add optional English translations. Test the preview, publish, and download a QR poster.'
+              '选择模板，填写中文题目并补充英文翻译。预览试填后即可发布并下载二维码海报。在发起问卷的浏览器中打开「我发起的」管理问卷，也可保存私人管理链接以便换设备使用。',
+              'Choose a template, write the Chinese questions and add optional English translations. Test the preview, publish, and download a QR poster. Use My polls in the original browser to manage polls, or save the private management link for another device.'
             ),
             '/new',
             t(loc, 'newPoll')
@@ -276,8 +288,8 @@ for (const page of ['guide', 'privacy'] as const) {
           [
             l('答卷与公开结果', 'Responses and public results'),
             l(
-              '公开页展示计数和比例。文本回答仅在管理端向获授权的管理员展示。',
-              'Public results show counts and percentages. Written responses are visible to authorized administrators in the workspace.'
+              '公开页展示计数和比例。站点管理员可以查看文字答复。新建的自助问卷会在答题前说明发起人也可查看文字答复。',
+              'Public results show counts and percentages. Site administrators can view written answers. New self-service polls tell participants when the poll creator can also see written answers.'
             )
           ],
           [

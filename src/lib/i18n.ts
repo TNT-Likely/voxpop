@@ -198,6 +198,9 @@ export const DICT: Record<string, Entry> = {
   optionsTooMany: { zh: '每道选择题最多 200 个选项', en: 'Use at most 200 options per question' },
   tooManyQuestions: { zh: '问卷需要 1 ~ 20 道题', en: 'A poll needs 1-20 questions' },
   createFailed: { zh: '创建失败', en: 'Failed to create' },
+  creatorCookiesRequired: { zh: '请允许本站 Cookie 并刷新页面，以便发布后管理问卷。', en: 'Allow cookies for this site and reload to manage the poll after publishing.' },
+  creatorTextNotice: { zh: '文字答复仅本卷发起人与站点管理员可见。请勿填写个人信息。', en: 'Written answers are visible to the poll creator and site administrators. Please omit personal information.' },
+  appSourceKeys: { zh: '添加 app、channel 以统计已登记的 App 渠道答卷。', en: 'Add app and channel to track responses from registered app channels.' },
 
   // 自助建票
   publicNewTitle: { zh: '创建问卷', en: 'Create a poll' },

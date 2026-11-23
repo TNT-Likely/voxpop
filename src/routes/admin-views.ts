@@ -2,7 +2,7 @@ import type { PollRow } from '../types';
 import type { adminListPolls, DashboardStats, PollFilters, RegistryEntry } from '../lib/db';
 import { pick } from '../lib/db';
 import { words } from '../lib/html';
-import { type Locale } from '../lib/i18n';
+import { t, type Locale } from '../lib/i18n';
 import { localPath } from '../lib/locale';
 import { esc, fmtDate, isClosed, MAX_DATE_SECONDS } from '../lib/util';
 
@@ -19,7 +19,7 @@ export const reportPath = (id: string, tab: ReportTab) => '/admin/p/' + encodeUR
 export const back = (loc: Locale) => `<a class="back" href="${url('/admin', loc)}">‹ ${words(loc)('工作台', 'Workspace')}</a>`;
 export const metrics = (items: [string, number][], loc: Locale) =>
   `<div class="metrics" style="--columns:${items.length}">${items.map(([k, v]) => `<div><span>${esc(k)}</span><b>${v.toLocaleString(loc)}</b></div>`).join('')}</div>`;
-export const statusBadge = (p: PollRow, loc: Locale) => {
+export const statusBadge = (p: Pick<PollRow, 'status' | 'close_at'>, loc: Locale) => {
   const l = words(loc);
   const label = p.status === 'draft' ? l('草稿', 'Draft') : p.status === 'closed' ? l('已截止', 'Closed') :
     isClosed(p) ? l('已到期', 'Expired') : l('进行中', 'Open');
@@ -117,17 +117,17 @@ export function settingsHtml(loc: Locale, p: PollRow, reg: Registry) {
     return `<fieldset class="ws-checks"><legend>${title}</legend><div class="tagset">${list.map(x => `<label class="tag"><input type="checkbox" name="${kind}" value="${esc(x.slug)}"${selected.includes(x.slug) ? ' checked' : ''}>${esc(x.name)}</label>`).join('') || `<span class="hint">${l('暂无标签', 'No tags yet')}</span>`}</div></fieldset>`;
   };
   const open = p.status === 'open' && !isClosed(p), expired = !!p.close_at && p.close_at <= Math.floor(Date.now() / 1000);
-  return `<form method="post" action="${url(base + '/meta', loc)}">${hidden('formVersion', '2')}<section class="panel"><h2>${l('发布与显示', 'Publishing and appearance')}</h2>
+  return `<form method="post" action="${url(base + '/meta', loc)}">${hidden('formVersion', '2')}<section class="panel" id="poll-publishing"><h2>${l('发布与显示', 'Publishing and appearance')}</h2>
     ${field(l('英文标题', 'English title'), `<input name="titleEn" value="${esc(p.title_en)}" maxlength="80">`)}
     <div class="two-fields">${field(l('问卷强调色', 'Poll accent'), `<input name="accent" type="color" value="${esc(p.accent || '#f8c91c')}">`)}
     ${field(l('截止日期（UTC 当日结束）', 'Closing date (end of day, UTC)'), `<input type="date" name="deadline" value="${dateValue(p.close_at)}">`)}</div>
     <label class="checkline"><input type="checkbox" name="listed" value="1"${p.visibility === 'listed' ? ' checked' : ''}>${l('收录到问卷广场', 'List on Explore')}</label></section>
-    <section class="panel"><h2>${l('应用与渠道', 'Apps and channels')}</h2>${checks('apps', l('应用', 'Apps'))}${checks('channels', l('渠道', 'Channels'))}
-    ${field(l('统计维度白名单', 'Allowed analytics dimensions'), `<input name="extraKeys" value="${esc(p.extra_keys)}" maxlength="263" placeholder="src, app_ver" spellcheck="false">`)}
-    <p class="field-note">${l('用逗号分隔，最多 8 个。请仅使用匿名分类标签。', 'Separate up to 8 keys with commas. Use anonymous categories.')}</p>
+    <section class="panel" id="app-targeting"><h2>${l('应用与渠道', 'Apps and channels')}</h2>${checks('apps', l('应用', 'Apps'))}${checks('channels', l('渠道', 'Channels'))}
+    ${field(l('统计维度白名单', 'Allowed analytics dimensions'), `<input name="extraKeys" value="${esc(p.extra_keys)}" maxlength="263" placeholder="app,channel" spellcheck="false">`)}
+    <p class="field-note">${l('用逗号分隔，最多 8 个。请仅使用匿名分类标签。', 'Separate up to 8 keys with commas. Use anonymous categories.')} ${t(loc, 'appSourceKeys')}</p>
     <a class="text-btn" href="${url('/admin/registry', loc)}">${l('维护标签', 'Manage tags')} →</a></section>
     <button class="btn primary">${l('保存设置', 'Save settings')}</button></form>
-    <section class="panel lifecycle"><h2>${l('问卷管理', 'Poll lifecycle')}</h2>
+    <section class="panel lifecycle" id="poll-lifecycle"><h2>${l('问卷管理', 'Poll lifecycle')}</h2>
     <div class="ws-lifecycle"><form method="post" action="${url(base + (open ? '/close' : '/open'), loc)}" data-confirm="${l(open ? '确认截止收集答卷？' : '确认重新开放问卷？', open ? 'Close this poll to new responses?' : 'Reopen this poll to new responses?')}">
     ${!open && expired ? field(l('新的截止日期（可留空，UTC）', 'New closing date (optional, UTC)'), '<input type="date" name="deadline">') : ''}
     <button class="btn">${open ? l('截止收集', 'Close poll') : l('重新开放', 'Reopen poll')}</button></form>

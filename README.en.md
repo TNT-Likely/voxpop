@@ -19,9 +19,11 @@ VoxPop is a self-hosted bilingual poll service for Cloudflare Workers and D1. Cr
 1. Open `/new` and choose a blank poll, feature vote, release feedback or event preferences template. Write the Chinese content and add English translations wherever needed. Missing translations fall back to the corresponding Chinese text.
 2. Add single-choice, multiple-choice, cascading (up to three levels) or free-text questions. Reorder questions, make them optional or required, and set answer limits. The editor saves drafts in the current browser.
 3. Show results immediately, after submitting a response, or after the poll closes. Set an optional closing date and accent color. Try the form in Preview, then publish.
-4. Share `/p/<id>` or download a QR invitation poster. Participants receive a receipt after submission. Once results are visible, select a question to create a PNG poster with counts and percentages. The denominator is the number of people who answered that question, so multiple-choice percentages can add up to more than 100%.
+4. Share `/p/<id>` or download a QR invitation poster. Participants can resume after refreshing the same tab and receive a receipt after submission. Once results are visible, select a question to create a PNG poster with counts and percentages. The denominator is the number of people who answered that question, so multiple-choice percentages can add up to more than 100%.
 
 Publicly created polls are available by link. Each source can create five polls per UTC day, counted using an HMAC of the originating IP address. Administrators can list a poll on Explore or target it to an app and channel. The language switch remembers your choice. Links can also specify `?lang=en` or `?lang=zh`. Appearance options include system, light and dark.
+
+Open My polls in the browser where you published a new self-service poll to view results, export responses, or close it. Save the private management link to manage it on another device. Replacing that link revokes the old link and access granted through it.
 
 ## Workspace
 
@@ -29,12 +31,12 @@ Sign in to `/admin` with `ADMIN_KEY`. Search polls by title and filter by status
 
 | Tab | What you can do |
 | --- | --- |
-| Results | Compare responses and pageviews over 7 or 14 days, inspect per-question totals and percentages, read written answers, and export JSON or CSV. |
-| Audience | See device, language, browser, operating system and region breakdowns. Compare choices by device or language and review allowed custom dimensions. |
-| Distribution | Copy participant links and embed code, download the QR poster, try wide and phone-sized embeds, and check whether a particular app and channel can discover the poll. |
+| Results | Compare responses and pageviews over 7 or 14 days, inspect per-question totals and percentages, read written answers, and export JSON or CSV with full cascading option paths. |
+| Audience | See device, language, browser, operating system and region breakdowns. Compare choices by device or language and review channel responses and allowed custom dimensions. |
+| Distribution | Copy participant links and embed code, download the QR poster, try wide and phone-sized embeds, and see why each App channel can or cannot discover the poll. |
 | Settings | Change visibility, closing date, accent, English title and targeting. Close, reopen or duplicate a poll. |
 
-Written answers are visible to signed-in administrators in reports and exports. Public results show the number of written answers. D1 saves the response, its answers and its submission event in a single transaction. Duplicate-response protection uses optional Turnstile verification, a visitor cookie and HMAC identity, a pre-insert check, and the unique constraint on `responses(poll_id, voter_hash)`.
+Signed-in administrators can view and export written answers. New self-service polls tell participants before they answer that the creator can also read written responses. Public results show the number of written answers. D1 saves the response, its answers and its submission event in a single transaction. Duplicate-response protection uses optional Turnstile verification, a visitor cookie and HMAC identity, a pre-insert check, and the unique constraint on `responses(poll_id, voter_hash)`.
 
 Analytics record anonymous visitor IDs, referring hosts and categorical dimensions. The identity calculation uses the IP address and User-Agent, while the analytics database stores their derived values. A daily UTC job aggregates views and submissions. Raw events are retained for 180 days and older daily totals continue to count toward historical views.
 
@@ -88,6 +90,8 @@ The Distribution tab provides script, npm and iframe examples. Replace the origi
 ```
 
 `GET /api/app/polls?app=beecount&channel=ipa&lang=en` returns open polls that match that entry point. Each item includes a localized title and a participant `url`. Manage app and channel tags in the workspace. Leaving a dimension empty makes the poll eligible for any value of that dimension. `GET /api/polls/<id>/results?lang=en` returns results according to the poll’s visibility policy and returns `403` while access is restricted.
+
+Add `app,channel` to Allowed analytics dimensions in the poll’s Settings to identify registered apps and channels from participation links. In Audience, see successful response counts by channel alongside sampled views still in retention. Responses without attribution appear under Unknown source.
 
 ## Stack
 

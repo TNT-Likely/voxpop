@@ -2,10 +2,6 @@
   'use strict';
   // Keep server-rendered forms and all embed recipes usable when scripts are unavailable.
   document.documentElement.classList.add('ws-enhanced');
-  document.addEventListener('submit', event => {
-    const message = event.target.dataset.confirm;
-    if (message && !window.confirm(message)) event.preventDefault();
-  });
   document.addEventListener('change', event => {
     const form = event.target.closest('form[data-auto-select]');
     if (form && event.target.tagName === 'SELECT') form.requestSubmit();

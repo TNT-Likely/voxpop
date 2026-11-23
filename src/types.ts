@@ -30,6 +30,8 @@ export interface PollRow {
   accent: string;
   visibility: 'listed' | 'unlisted';
   creator_hash: string;
+  owner_browser_hash: string;
+  owner_link_nonce: string;
   channels: string;
   apps: string;
   created_at: number;
@@ -69,6 +71,11 @@ export interface RespondDims {
   browser: string;
   os: string;
   lang: string;
+}
+
+export interface AppSource {
+  app: string;
+  channel: string;
 }
 
 /** 后台创建问卷的已解析输入 */

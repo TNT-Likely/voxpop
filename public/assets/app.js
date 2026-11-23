@@ -93,6 +93,10 @@
     }
   });
   media.addEventListener('change', paintTheme);
+  document.addEventListener('submit', (event) => {
+    const message = event.target.dataset.confirm;
+    if (message && !window.confirm(message)) event.preventDefault();
+  });
   function verification(host, siteKey) {
     if (!siteKey) return { token: () => '', reset() {}, dispose() {} };
     const slot = document.createElement('div');
@@ -243,11 +247,21 @@
       return uuid();
     }
   }
+  function appSource(allowed, params = new URLSearchParams(location.search)) {
+    if (params.get('src') !== 'app') return;
+    const source = { src: 'app' };
+    for (const key of ['app', 'channel']) {
+      const slug = params.get(key);
+      if (allowed.includes(key) && /^[a-z0-9_-]{1,32}$/.test(slug || '')) source[key] = slug;
+    }
+    if (source.app || source.channel) return source;
+  }
   function pageview() {
     try {
       var extra = {};
       var allowed = data('vp-data')?.extraKeys || [];
-      new URLSearchParams(location.search).forEach(function (v, k) {
+      var params = new URLSearchParams(location.search);
+      params.forEach(function (v, k) {
         if (allowed.includes(k)) extra[k] = v;
       });
       var m = location.pathname.match(/^\/(?:p|embed)\/([a-z0-9]+)/);
@@ -261,7 +275,8 @@
         lang: document.documentElement.lang.split('-')[0],
         referrer: document.referrer ? new URL(document.referrer).origin : '',
         dims: detectDims(),
-        extra: extra
+        extra: extra,
+        source: appSource(allowed, params)
       };
       var body = JSON.stringify(payload);
       if (navigator.sendBeacon?.('/api/t', new Blob([body], { type: 'application/json' }))) return;
@@ -285,6 +300,7 @@
     info,
     verification,
     detectDims,
+    appSource,
     sessionId,
     refreshLocale() {
       dictionary = data('vp-locale');
@@ -292,7 +308,7 @@
     }
   };
   paintTheme();
-  if (!document.body.hasAttribute('data-preview')) pageview();
+  if (!document.body.matches('[data-preview], [data-no-analytics]')) pageview();
   if (document.body.classList.contains('is-embed') && parent !== window) {
     let previous = 0;
     function resize() {

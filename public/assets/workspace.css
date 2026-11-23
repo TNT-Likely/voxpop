@@ -1,4 +1,4 @@
-.ws-notice,.ws-match { margin: 12px 0 18px; }
+.ws-notice { margin: 12px 0 18px; }
 .ws-error { border-inline-start: 3px solid var(--danger); }
 .ws-filter-actions,.ws-lifecycle,.ws-filter-form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .ws-filter-actions { margin: 4px 0 13px; }
@@ -14,8 +14,7 @@
 .ws-segments a[aria-current] { background: var(--surface); color: var(--ink); border-color: var(--line); }
 .ws-code-controls { display: none; margin-top: 12px; }
 .ws-enhanced .ws-code-controls { display: inline-flex; }
-.ws-match { border-inline-start: 3px solid var(--muted); }
-.ws-match[data-match="true"] { border-inline-start-color: var(--green); }
+#discovery .selected-channel { background: var(--soft); }
 .ws-lifecycle .field { margin-top: 0; }
 .question .notes li { align-items: baseline; }
 .question .notes li span { white-space: pre-wrap; }

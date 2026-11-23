@@ -42,7 +42,7 @@
     if (question.type === 'cascade') {
       control = `<div class="cascade">${cascadeLevels(question, value)}</div>`;
     } else if (question.type === 'text') {
-      control = `<textarea rows="3" maxlength="${question.maxLen}" aria-labelledby="title-${id}">${esc(value || '')}</textarea><div class="field-note end"><span data-chars>${(value || '').length}</span> / ${question.maxLen}</div>`;
+      control = `<textarea rows="3" maxlength="${question.maxLen}" aria-labelledby="title-${id}">\n${esc(value || '')}</textarea><div class="field-note end"><span data-chars>${(value || '').length}</span> / ${question.maxLen}</div>`;
     } else {
       const multi = question.type === 'multi';
       const choices = question.options.map((option) => {
@@ -56,17 +56,34 @@
   }
 
   // The public page keeps this state when it swaps its translated view in place.
-  function mount(host, questions, values, { siteKey = '', label, onSubmit, preview = false, state = {} }) {
+  function mount(host, questions, values, { siteKey = '', label, onSubmit, preview = false, state = {}, draft }) {
     const required = questions.filter((question) => question.required);
     const invalid = (state.invalid ||= new Set());
     const progressLabel = text('必答进度', 'Required questions');
     host.innerHTML = `<form class="poll-form" novalidate><div class="progress-row"><span>${progressLabel}</span><b></b><progress aria-label="${progressLabel}" max="${required.length || 1}"></progress></div>
+      ${draft ? `<div class="actions ballot-draft"><span class="hint" data-draft-note></span><button type="button" class="text-btn" data-clear-draft hidden>${text('清除暂存答案', 'Clear draft answers')}</button></div>` : ''}
       ${questions.map((question, i) => questionCard(question, i, values[question.id])).join('')}<div class="challenge"></div><div class="form-tail"><button class="btn primary" type="submit">${esc(label)}</button><span class="hint">${preview ? text('试填仅用于预览', 'Test answers stay in this preview') : text('每台设备可提交一份答卷', 'One response per device')}</span></div><p class="feedback" role="status"></p></form>`;
     const form = host.querySelector('form'),
       submit = form.querySelector('[type=submit]'),
       message = form.querySelector('.feedback');
     const fields = new Map([...form.querySelectorAll('[data-q]')].map((field) => [field.dataset.q, field]));
     const widget = verification(form.querySelector('.challenge'), siteKey);
+    const clear = form.querySelector('[data-clear-draft]');
+    function reflectDraft(available, restored = false) {
+      if (!clear) return;
+      clear.hidden = !Object.values(values).some((value) => value?.length > 0);
+      form.querySelector('[data-draft-note]').textContent = restored
+        ? text('已恢复此标签页的暂存答案。', 'Restored the answers saved in this tab.')
+        : available
+          ? text('答案暂存在此标签页，刷新后可继续。', 'Answers are saved in this tab so you can continue after refreshing.')
+          : text('此标签页无法暂存答案。', 'This tab cannot save a draft.');
+    }
+    if (draft) {
+      reflectDraft(draft.available, draft.restored);
+      clear.addEventListener('click', () => {
+        if (!submit.disabled && confirm(text('清除这份尚未提交的答卷？', 'Clear these unsubmitted answers?'))) draft.clear();
+      });
+    }
     function progress() {
       const n = required.filter((question) => complete(question, values[question.id])).length;
       form.querySelector('progress').value = required.length ? n : 1;
@@ -126,6 +143,7 @@
       }
       feedback();
       progress();
+      if (draft) reflectDraft(draft.save());
     });
     form.addEventListener('submit', async (event) => {
       event.preventDefault();

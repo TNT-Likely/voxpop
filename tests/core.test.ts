@@ -219,7 +219,7 @@ const env = { SERVER_SALT: 'test-salt' } as Env;
 const poll: PollRow = {
   id: 'p1', title: '', description: '', dedup_mode: 'device', result_policy: 'after_vote',
   status: 'open', close_at: null, extra_keys: '', accent: '', visibility: 'listed',
-  creator_hash: '', channels: '', apps: '', created_at: 0, closed_at: null,
+  creator_hash: '', owner_browser_hash: '', owner_link_nonce: '', channels: '', apps: '', created_at: 0, closed_at: null,
 };
 
 describe('voterHash', () => {

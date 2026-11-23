@@ -213,7 +213,7 @@
     ${lang === 'en' ? '<p class="hint">' + t('英文留空时显示中文原文。', 'Empty English fields use their Chinese text.') + '</p>' : ''}</section>
     ${d.questions.map(editQuestion).join('')}<div class="add-row">${field(T('qTypeLabel'), select('id="add-type"', types(), 'single'))}${button('add-question', T('addQuestion'))}</div>
     <section class="panel"><h2>${t('发布设置', 'Publishing settings')}</h2><div class="two-fields">${field(t('公布结果', 'Show results'), select('data-field="policy"', policies(), d.policy))}${field(t('截止日期（UTC，选填）', 'Closing date (UTC, optional)'), input(d.close, 'type="date" data-field="close"'))}</div>
-    ${field(t('问卷强调色', 'Poll accent'), input(d.accent, 'type="color" data-field="accent"'))}${admin ? `<label class="checkline"><input type="checkbox" data-field="listed"${d.listed ? ' checked' : ''}>${t('收录到问卷广场', 'List on Explore')}</label>${tags('apps')}${tags('channels')}${field(T('extraKeysLabel'), input(d.keys, 'data-field="keys" maxlength="200" placeholder="src,app_ver"'))}` : `<p class="hint">${T('unlistedNotice')} ${T('dailyLimitNotice', { n: config.dailyLimit })} ${T('contentNotice')}</p>`}</section>
+    ${field(t('问卷强调色', 'Poll accent'), input(d.accent, 'type="color" data-field="accent"'))}${admin ? `<label class="checkline"><input type="checkbox" data-field="listed"${d.listed ? ' checked' : ''}>${t('收录到问卷广场', 'List on Explore')}</label>${tags('apps')}${tags('channels')}${field(T('extraKeysLabel'), input(d.keys, 'data-field="keys" maxlength="263" placeholder="app,channel"'))}<p class="field-note">${T('appSourceKeys')}</p>` : `<p class="hint">${T('unlistedNotice')} ${T('dailyLimitNotice', { n: config.dailyLimit })} ${T('contentNotice')}</p>`}</section>
     <p class="editor-error" role="alert"></p><div class="form-tail">${button('preview', t('预览问卷 →', 'Preview poll →'), '', 'btn primary')}${button('clear', t('清除草稿', 'Clear draft'), '', 'text-btn')}<span class="hint" data-draft-status>${draftNote()}</span></div>`;
   }
   function validate() {
@@ -280,9 +280,10 @@
       root.innerHTML = steps + editHTML();
       return;
     }
+    const notice = !admin && d.questions.some(q => q.type === 'text') ? `<p class="notice">${T('creatorTextNotice')}</p>` : '';
     root.innerHTML =
       steps +
-      `<section class="panel"><div class="section-head"><div><h2>${t('发布前预览', 'Preview before publishing')}</h2><p class="hint">${d.listed ? t('收录到广场', 'Listed on Explore') : t('通过链接参与', 'Available by link')} · ${policies().find((x) => x[0] === d.policy)[1]} · ${esc(d.close || t('长期开放', 'No deadline'))}</p></div></div><div class="challenge"></div><div class="actions">${button('edit', t('返回编辑', 'Back to editing'))}${button('publish', t('发布问卷', 'Publish poll'), '', 'btn primary')}</div><p class="feedback" role="status"></p></section><div class="preview-inner"><div class="heading"><h2>${esc(display(d.title))}</h2><p>${esc(display(d.description))}</p></div><div id="test-form"></div></div>`;
+      `<section class="panel"><div class="section-head"><div><h2>${t('发布前预览', 'Preview before publishing')}</h2><p class="hint">${d.listed ? t('收录到广场', 'Listed on Explore') : t('通过链接参与', 'Available by link')} · ${policies().find((x) => x[0] === d.policy)[1]} · ${esc(d.close || t('长期开放', 'No deadline'))}</p></div></div><div class="challenge"></div><div class="actions">${button('edit', t('返回编辑', 'Back to editing'))}${button('publish', t('发布问卷', 'Publish poll'), '', 'btn primary')}</div><p class="feedback" role="status"></p></section><div class="preview-inner"><div class="heading"><h2>${esc(display(d.title))}</h2><p>${esc(display(d.description))}</p></div>${notice}<div id="test-form"></div></div>`;
     root.querySelector('.preview-inner').style.setProperty('--accent', d.accent);
     testForm = VoxForm.mount(
       root.querySelector('#test-form'),
@@ -316,6 +317,7 @@
     root.querySelectorAll('[data-act]').forEach((b) => (b.disabled = true));
     const body = {
       requestId: d.requestId,
+      ownerManagement: !admin,
       title: d.title.zh,
       titleEn: d.title.en,
       description: d.description.zh,

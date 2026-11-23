@@ -5,7 +5,7 @@ import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import { unstable_splitSqlQuery } from 'wrangler';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { getCrossAnalysis, getDailySeries, getPoll, getPollPageviews, type ResultsPayload } from '../src/lib/db';
+import { getAppSourceCounts, getCrossAnalysis, getDailySeries, getPoll, getPollPageviews, type ResultsPayload } from '../src/lib/db';
 
 const origin = 'https://voxpop.test';
 const password = 'local-regression-admin';
@@ -268,6 +268,142 @@ it('keeps public polls link-only, retries a draft once, and caps simultaneous pu
     const page = await pollPage(legacy);
     expect(page.questions).toHaveLength(questions.length);
   }
+});
+
+it('grants a new public creator access to one poll and replaces previously shared management access', async () => {
+  const creator = await fetchPage('/new?lang=en');
+  const browser = creator.headers.getSetCookie().find(c => c.startsWith('__Host-vp_creator='))!;
+  expect(browser).toContain('HttpOnly');
+  expect(browser).toContain('SameSite=Lax');
+  const browserCookie = browser.split(';')[0];
+  const draft = pollBody({ ownerManagement: true, title: '新自助问卷', titleEn: 'New self-service poll', requestId: randomUUID() });
+  const address = { 'CF-Connecting-IP': '192.0.2.14' };
+  const published = await post('/api/public/polls', draft, browserCookie, address);
+  expect(published.status).toBe(200);
+  const { id } = await published.json() as { id: string };
+  expect(await (await post('/api/public/polls', draft, browserCookie, address)).json()).toEqual({ ok: true, id });
+  const pollPath = '/p/' + id, manage = '/manage/' + id;
+  const original = { headers: { cookie: browserCookie } };
+  expect(await (await fetchPage(pollPath + '/published', original)).text()).toContain(manage);
+  expect(await (await fetchPage('/my-polls?lang=en', original)).text()).toContain('New self-service poll');
+  expect(await (await fetchPage('/my-polls?lang=en')).text()).not.toContain('New self-service poll');
+
+  const ballot = await fetchPage(pollPath + '?lang=en');
+  expect(await ballot.text()).toContain('Written answers are visible to the poll creator');
+  const [choice, , , note] = (await pollPage(pollPath)).questions;
+  const answers = [
+    { questionId: choice.id, optionIds: [choice.options[0].id] },
+    { questionId: note.id, text: 'A private suggestion for the creator' },
+  ];
+  expect((await post('/api/polls/' + id + '/respond', { answers }, visitor())).status).toBe(200);
+  expect((await fetchPage('/api/polls/' + id + '/results', original)).status).toBe(403);
+  const report = await fetchPage(manage + '?lang=en', original);
+  expect(report.headers.get('cache-control')).toBe('private, no-store');
+  expect(report.headers.get('referrer-policy')).toBe('same-origin');
+  const html = await report.text();
+  expect(html).toContain('data-no-analytics');
+  expect(html).toContain(answers[1].text);
+  const firstToken = html.match(/id="management-link"[^>]*#[a-f0-9]{64}(?=")/)![0].split('#')[1];
+  expect(await (await fetchPage(manage)).text()).not.toContain(answers[1].text);
+  expect((await fetchPage(manage + '/export')).status).toBe(403);
+  const unlocked = await post(manage + '/unlock', { token: firstToken });
+  expect(unlocked.status).toBe(200);
+  const delegate = unlocked.headers.getSetCookie().find(c => c.startsWith('__Secure-vp_manager='))!;
+  expect(delegate).toContain('Path=' + manage);
+  const delegation = { headers: { cookie: delegate.split(';')[0] } };
+  const csv = await (await fetchPage(manage + '/export', delegation)).text();
+  expect(csv).toContain(answers[1].text);
+  expect(csv.split('\r\n')[0]).toBe('response_id,submitted_at,lang,question,answer,question_id,option_id,option_path');
+  const json = await (await fetchPage('/admin/polls/' + id + '/export', asAdmin())).text();
+  expect(json).not.toContain('owner_browser_hash');
+  expect(json).not.toContain('owner_link_nonce');
+
+  const legacy = await post('/api/public/polls', pollBody({ title: 'Legacy client' }), browserCookie, address);
+  const legacyPath = '/manage/' + (await legacy.json() as { id: string }).id;
+  expect((await fetchPage(legacyPath + '/export', original)).status).toBe(403);
+  expect((await fetchPage(legacyPath + '/export', delegation)).status).toBe(403);
+  expect((await post(manage + '/close', {})).status).toBe(403);
+  expect((await post(manage + '/rotate', {}, browserCookie)).status).toBe(303);
+  expect((await post(manage + '/unlock', { token: firstToken })).status).toBe(403);
+  expect((await fetchPage(manage + '/export', delegation)).status).toBe(403);
+  expect((await fetchPage(manage + '/export', original)).status).toBe(200);
+  const next = await (await fetchPage(manage, original)).text();
+  const newToken = next.match(/id="management-link"[^>]*#[a-f0-9]{64}(?=")/)![0].split('#')[1];
+  expect(newToken).not.toBe(firstToken);
+  const second = await post(manage + '/unlock', { token: newToken });
+  expect(second.status).toBe(200);
+  expect((await post(manage + '/close', {}, second.headers.getSetCookie()[0].split(';')[0])).status).toBe(303);
+  expect((await post('/api/polls/' + id + '/respond', { answers }, visitor())).status).toBe(403);
+  const publicResults = await (await fetchPage('/api/polls/' + id + '/results')).text();
+  expect(publicResults).not.toContain(answers[1].text);
+  expect(publicResults).toContain('"total":1');
+});
+
+it('counts successful responses by registered app entry and exports distinct bilingual cascade paths', async () => {
+  const id = await createAdminPoll({ apps: 'beecount', channels: 'appstore,googleplay', visibility: 'unlisted', extraKeys: 'app,channel', questions: [
+    { type: 'cascade', required: true, title: '改进哪一块？', titleEn: 'Area', options: [
+      { label: '账本', labelEn: 'Ledgers' }, { label: '其他', labelEn: 'Other', depth: 1 },
+      { label: '报表', labelEn: 'Reports' }, { label: '其他', labelEn: 'Other', depth: 1 },
+    ] },
+  ] });
+  const [cascade] = (await pollPage('/p/' + id)).questions;
+  const source = { src: 'app', app: 'beecount', channel: 'appstore' };
+  const other = { ...source, channel: 'googleplay' };
+  for (const entry of [source, other]) {
+    expect((await post('/api/t', { type: 'pageview', poll_id: id, path: '/p/' + id, source: entry })).status).toBe(204);
+  }
+  const submit = '/api/polls/' + id + '/respond';
+  const first = { answers: [{ questionId: cascade.id, optionIds: [cascade.options[1].id] }], source };
+  const participant = visitor();
+  expect((await post(submit, first, participant)).status).toBe(200);
+  expect((await post(submit, { ...first, source: other }, participant)).status).toBe(409);
+  expect((await post(submit, {
+    answers: [{ questionId: cascade.id, optionIds: [cascade.options[3].id] }],
+    source: { src: 'app', app: 'unregistered', channel: 'unregistered' },
+  }, visitor())).status).toBe(200);
+  expect(await getAppSourceCounts(db, id)).toEqual([
+    { app: 'beecount', channel: 'appstore', responses: 1, pageviews: 1 },
+    { app: 'beecount', channel: 'googleplay', responses: 0, pageviews: 1 },
+    { app: '', channel: '', responses: 1, pageviews: 0 },
+  ]);
+  expect((await db.prepare("SELECT source_app, source_channel FROM events WHERE poll_id=? AND type='respond' ORDER BY id")
+    .bind(id).all()).results).toEqual([
+      { source_app: 'beecount', source_channel: 'appstore' },
+      { source_app: '', source_channel: '' },
+    ]);
+  const exportPath = '/admin/polls/' + id + '/export?format=csv&lang=';
+  const [zh, en] = await Promise.all(['zh', 'en'].map(async (lang) => (await fetchPage(exportPath + lang, asAdmin())).text()));
+  expect(zh).toContain(`其他,${cascade.id},${cascade.options[1].id},账本 → 其他,beecount,appstore`);
+  expect(zh).toContain(`其他,${cascade.id},${cascade.options[3].id},报表 → 其他,,`);
+  expect(en).toContain(`Other,${cascade.id},${cascade.options[1].id},Ledgers → Other,beecount,appstore`);
+  expect(en).toContain(`Other,${cascade.id},${cascade.options[3].id},Reports → Other,,`);
+  const audience = await (await fetchPage('/admin/p/' + id + '?tab=audience&lang=en', asAdmin())).text();
+  expect(audience).toContain('Google Play</td><td>1</td><td>0</td>');
+  expect(audience).toContain('Unknown source</th><td>—</td><td>1</td>');
+  // Attribution lives on the responses even after the sampled events expire.
+  await db.prepare('DELETE FROM events WHERE poll_id=?').bind(id).run();
+  expect(await getAppSourceCounts(db, id)).toEqual([
+    { app: 'beecount', channel: 'appstore', responses: 1, pageviews: 0 },
+    { app: '', channel: '', responses: 1, pageviews: 0 },
+  ]);
+});
+
+it('shows all registered deployment channels and distinguishes targeting, expiry and closure', async () => {
+  const id = await createAdminPoll({ apps: 'beecount', channels: 'appstore', visibility: 'unlisted' });
+  const distribution = (app: string) => fetchPage('/admin/p/' + id + '?tab=distribution&lang=en&app=' + app, asAdmin());
+  const html = await (await distribution('beecount')).text();
+  for (const channel of ['appstore', 'googleplay', 'apk', 'ipa'])
+    expect(html).toContain(`data-channel="${channel}" data-match="${channel === 'appstore'}"`);
+  expect(html).toContain('This channel is outside the targeting');
+  expect(await (await distribution('panwatch')).text()).toContain('This app is outside the targeting');
+  await db.prepare('UPDATE polls SET close_at=1 WHERE id=?').bind(id).run();
+  const expired = await (await distribution('beecount')).text();
+  expect(expired).toContain('data-channel="appstore" data-match="false"');
+  expect(expired).toContain('The deadline has passed');
+  expect((await post('/admin/polls/' + id + '/close', {}, adminCookie)).status).toBe(303);
+  expect(await (await distribution('beecount')).text()).toContain('The poll was closed manually');
+  const feed = await (await fetchPage('/api/app/polls?app=beecount&channel=appstore&lang=en')).json() as { polls: { id: string }[] };
+  expect(feed.polls.some(p => p.id === id)).toBe(false);
 });
 
 it('combines archived history, unprocessed days and live pageviews without counting overlapping rows twice', async () => {

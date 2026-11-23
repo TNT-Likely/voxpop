@@ -5,6 +5,7 @@ import { layout, notFoundBody } from './lib/html';
 import { pages } from './routes/pages';
 import { api } from './routes/api';
 import { admin } from './routes/admin';
+import { owner } from './routes/owner';
 import { runDailyRollup } from './lib/cron';
 import { localeOf } from './lib/locale';
 
@@ -12,6 +13,7 @@ const app = new Hono<{ Bindings: Env }>();
 
 app.route('/', pages);
 app.route('/', api);
+app.route('/', owner);
 app.route('/', admin);
 
 app.notFound(c => {

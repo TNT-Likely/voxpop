@@ -1,5 +1,5 @@
 import type {
-  AnswerInput, Env, OptionRow, PollInput, PollRow, QuestionRow, RespondDims,
+  AnswerInput, AppSource, Env, OptionRow, PollInput, PollRow, QuestionRow, RespondDims,
 } from '../types';
 import { genId, isMetricKey, isMetricValue, nowSec, utcDayStartSec } from './util';
 
@@ -83,13 +83,16 @@ export async function getReceipt(db: D1Database, pollId: string, voterHash: stri
 }
 
 /** 创建问卷：poll + questions + options 一个事务写入，返回问卷 ID */
-export async function createPoll(db: D1Database, input: PollInput, pollId = genId()): Promise<string> {
+export async function createPoll(db: D1Database, input: PollInput, pollId = genId(), ownerBrowserHash = ''): Promise<string> {
   const ts = nowSec();
   const stmts: D1PreparedStatement[] = [];
   stmts.push(db.prepare(
-    `INSERT INTO polls (id, title, title_en, description, description_en, dedup_mode, result_policy, status, close_at, extra_keys, accent, visibility, creator_hash, channels, apps, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(pollId, input.title, input.titleEn, input.description, input.descriptionEn, input.dedupMode, input.resultPolicy, input.closeAt, input.extraKeys, input.accent, input.visibility, input.creatorHash, input.channels, input.apps, ts));
+    `INSERT INTO polls (id, title, title_en, description, description_en, dedup_mode, result_policy, status,
+       close_at, extra_keys, accent, visibility, creator_hash, channels, apps, created_at, owner_browser_hash, owner_link_nonce)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(pollId, input.title, input.titleEn, input.description, input.descriptionEn, input.dedupMode,
+    input.resultPolicy, input.closeAt, input.extraKeys, input.accent, input.visibility, input.creatorHash,
+    input.channels, input.apps, ts, ownerBrowserHash, ownerBrowserHash ? crypto.randomUUID() : ''));
 
   let sort = 0;
   for (const q of input.questions) {
@@ -195,7 +198,7 @@ export interface AppFeedPoll {
  * 应用与渠道双维匹配（空标签 = 通配）；已收录问卷始终可见，
  * 未收录问卷必须显式定向了应用或渠道（App 专属问卷）。
  */
-export async function listForAppFeed(db: D1Database, app: string, channel: string, limit = 10, offset = 0, onlyId?: string): Promise<AppFeedPoll[]> {
+export async function listForAppFeed(db: D1Database, app: string, channel: string, limit = 10, offset = 0): Promise<AppFeedPoll[]> {
   const { results } = await db.prepare(
     `SELECT p.id, p.title, p.title_en, p.description, p.description_en, p.close_at, p.accent
      FROM polls p
@@ -204,10 +207,41 @@ export async function listForAppFeed(db: D1Database, app: string, channel: strin
        AND (p.apps = '' OR instr(',' || p.apps || ',', ',' || ? || ',') > 0)
        AND (p.channels = '' OR instr(',' || p.channels || ',', ',' || ? || ',') > 0)
        AND (p.visibility = 'listed' OR p.channels != '' OR p.apps != '')
-       ${onlyId ? 'AND p.id=?' : ''}
      ORDER BY p.created_at DESC LIMIT ? OFFSET ?`
-  ).bind(nowSec(), app, channel, ...(onlyId ? [onlyId] : []), limit, offset).all();
+  ).bind(nowSec(), app, channel, limit, offset).all();
   return (results ?? []) as unknown as AppFeedPoll[];
+}
+
+/** Explains the same eligibility rules used by listForAppFeed before pagination. */
+export function appFeedStatus(poll: PollRow, app: string, channel: string, now: number) {
+  if (poll.status !== 'open') return poll.status;
+  if (poll.close_at !== null && poll.close_at <= now) return 'expired';
+  if (poll.apps && !poll.apps.split(',').includes(app)) return 'app';
+  if (poll.channels && !poll.channels.split(',').includes(channel)) return 'channel';
+  if (poll.visibility === 'unlisted' && !poll.apps && !poll.channels) return 'unlisted';
+  return 'eligible';
+}
+
+export interface AppSourceCount extends AppSource {
+  responses: number;
+  pageviews: number;
+}
+
+export async function getAppSourceCounts(db: D1Database, pollId: string): Promise<AppSourceCount[]> {
+  const { results } = await db.prepare(
+    `WITH counts AS (
+       SELECT source_app AS app, source_channel AS channel, COUNT(*) AS responses, 0 AS pageviews
+       FROM responses WHERE poll_id = ?1 GROUP BY source_app, source_channel
+       UNION ALL
+       SELECT source_app, source_channel, 0, COUNT(*)
+       FROM events WHERE poll_id = ?1 AND type = 'pageview' AND (source_app <> '' OR source_channel <> '')
+       GROUP BY source_app, source_channel
+     )
+     SELECT app, channel, SUM(responses) AS responses, SUM(pageviews) AS pageviews
+     FROM counts GROUP BY app, channel
+     ORDER BY (app = '' AND channel = ''), responses DESC, pageviews DESC, app, channel`
+  ).bind(pollId).all<AppSourceCount>();
+  return results;
 }
 
 export interface CrossRow { label: string; counts: Record<string, number>; total: number }
@@ -280,31 +314,53 @@ export async function getCrossAnalysis(db: D1Database, poll: PollRow, locale = '
 }
 
 /** CSV 导出：答卷长表（一行一答案），UTF-8 BOM 便于 Excel 直接打开 */
-export async function exportPollCsv(db: D1Database, pollId: string, locale = 'zh'): Promise<string | null> {
+export async function exportPollCsv(db: D1Database, pollId: string, locale = 'zh', scope: 'workspace' | 'creator' = 'workspace'): Promise<string | null> {
   const poll = await getPoll(db, pollId);
   if (!poll) return null;
   const questions = await getQuestions(db, pollId);
   const optionsMap = await getOptionsByQuestionIds(db, questions.map((q) => q.id));
   const labelOf = new Map<string, string>();
-  for (const list of optionsMap.values()) for (const o of list) labelOf.set(o.id, pick(locale, o.label, o.label_en));
+  const pathOf = new Map<string, string>();
+  for (const list of optionsMap.values()) {
+    const byId = new Map(list.map((option) => [option.id, option]));
+    for (const option of list) labelOf.set(option.id, pick(locale, option.label, option.label_en));
+    for (const option of list) {
+      const parts: string[] = [];
+      const seen = new Set<string>();
+      let node: OptionRow | undefined = option;
+      while (node && !seen.has(node.id)) {
+        seen.add(node.id);
+        parts.push(labelOf.get(node.id)!);
+        node = node.parent_id ? byId.get(node.parent_id) : undefined;
+      }
+      pathOf.set(option.id, parts.reverse().join(' → '));
+    }
+  }
   const qTitle = new Map(questions.map((q) => [q.id, pick(locale, q.title, q.title_en)]));
   const { results: rows } = await db.prepare(
-    `SELECT r.id, r.created_at, r.lang, r.country, r.device, r.browser, r.os,
+    `SELECT r.id, r.created_at, r.lang, r.country, r.device, r.browser, r.os, r.source_app, r.source_channel,
             a.question_id, a.option_id, a.text_value
      FROM responses r LEFT JOIN answers a ON a.response_id=r.id
      WHERE r.poll_id=? ORDER BY r.created_at, r.id, a.id`
   ).bind(pollId).all<{id: string; created_at: number; lang: string; country: string; device: string;
-    browser: string; os: string; question_id: string | null; option_id: string | null; text_value: string | null}>();
+    browser: string; os: string; source_app: string; source_channel: string;
+    question_id: string | null; option_id: string | null; text_value: string | null}>();
   const cell = (value: string) => {
     const safe = /^(?:[\t\r\n]|\s*[=+@-])/.test(value) ? "'" + value : value;
     return /[",\r\n]/.test(safe) ? '"' + safe.replaceAll('"', '""') + '"' : safe;
   };
-  const lines = ['response_id,submitted_at,lang,country,device,browser,os,question,answer'];
+  const includeDimensions = scope === 'workspace';
+  const dimensionColumns = includeDimensions ? ',country,device,browser,os' : '';
+  const sourceColumns = includeDimensions ? ',source_app,source_channel' : '';
+  const lines = [`response_id,submitted_at,lang${dimensionColumns},question,answer,question_id,option_id,option_path${sourceColumns}`];
   for (const r of rows) {
     const title = r.question_id ? qTitle.get(r.question_id) ?? r.question_id : '(no answers)';
     const answer = r.option_id ? labelOf.get(r.option_id) ?? r.option_id : r.text_value ?? '';
-    lines.push([r.id, new Date(r.created_at * 1000).toISOString(), r.lang, r.country,
-      r.device, r.browser, r.os, title, answer].map(cell).join(','));
+    const path = r.option_id ? pathOf.get(r.option_id) ?? '' : '';
+    const dims = includeDimensions ? [r.country, r.device, r.browser, r.os] : [];
+    const source = includeDimensions ? [r.source_app, r.source_channel] : [];
+    lines.push([r.id, new Date(r.created_at * 1000).toISOString(), r.lang, ...dims,
+      title, answer, r.question_id ?? '', r.option_id ?? '', path, ...source].map(cell).join(','));
   }
   return '\uFEFF' + lines.join('\r\n');
 }
@@ -315,6 +371,9 @@ export async function deletePoll(db: D1Database, id: string): Promise<void> {
 }
 
 /** 写入答卷：业务预检 + 一个事务写入答卷、答案与 respond 事件；唯一约束兜底 */
+const registeredApp = "COALESCE((SELECT slug FROM registry WHERE kind = 'app' AND slug = ?), '')";
+const registeredChannel = "COALESCE((SELECT slug FROM registry WHERE kind = 'channel' AND slug = ?), '')";
+
 export async function respondToPoll(
   db: D1Database,
   poll: PollRow,
@@ -322,7 +381,8 @@ export async function respondToPoll(
   vid: string,
   dims: RespondDims,
   answers: AnswerInput[],
-  sessionId: string
+  sessionId: string,
+  source: AppSource
 ): Promise<{ ok: true; receipt: string } | { ok: false; reason: 'already_responded' | 'poll_closed'; receipt?: string }> {
   const previous = await getReceipt(db, poll.id, voterHash);
   if (previous) return { ok: false, reason: 'already_responded', receipt: previous };
@@ -331,10 +391,10 @@ export async function respondToPoll(
   const ts = nowSec();
   const stmts: D1PreparedStatement[] = [];
   stmts.push(db.prepare(
-    `INSERT INTO responses (id, poll_id, voter_hash, country, device, browser, os, lang, created_at)
-     SELECT ?, id, ?, ?, ?, ?, ?, ?, ? FROM polls
+    `INSERT INTO responses (id, poll_id, voter_hash, country, device, browser, os, lang, created_at, source_app, source_channel)
+     SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ${registeredApp}, ${registeredChannel} FROM polls
      WHERE id=? AND status='open' AND (close_at IS NULL OR close_at>unixepoch())`
-  ).bind(responseId, voterHash, dims.country, dims.device, dims.browser, dims.os, dims.lang, ts, poll.id));
+  ).bind(responseId, voterHash, dims.country, dims.device, dims.browser, dims.os, dims.lang, ts, source.app, source.channel, poll.id));
   for (const a of answers) {
     for (const oid of a.optionIds ?? []) {
       stmts.push(db.prepare(
@@ -348,8 +408,9 @@ export async function respondToPoll(
     }
   }
   stmts.push(db.prepare(
-    `INSERT INTO events (type, poll_id, path, visitor_id, session_id, country, device, browser, os, lang, ts)
-     SELECT 'respond', poll_id, ?, ?, ?, country, device, browser, os, lang, created_at FROM responses WHERE id=?`
+    `INSERT INTO events (type, poll_id, path, visitor_id, session_id, country, device, browser, os, lang, ts, source_app, source_channel)
+     SELECT 'respond', poll_id, ?, ?, ?, country, device, browser, os, lang, created_at, source_app, source_channel
+     FROM responses WHERE id=?`
   ).bind('/p/' + poll.id, vid, sessionId, responseId));
 
   try {
@@ -488,14 +549,14 @@ export async function buildResults(db: D1Database, poll: PollRow, includeText: b
 export async function insertEvent(db: D1Database, e: {
   type: string; pollId: string; path: string; visitorId: string; sessionId: string;
   country: string; device: string; browser: string; os: string;
-  lang: string; screen: string; referrer: string; extra: string;
+  lang: string; screen: string; referrer: string; extra: string; source: AppSource;
 }): Promise<void> {
   await db.prepare(
-    `INSERT INTO events (type, poll_id, path, visitor_id, session_id, country, device, browser, os, lang, screen, referrer, extra, ts)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO events (type, poll_id, path, visitor_id, session_id, country, device, browser, os, lang, screen, referrer, extra, ts, source_app, source_channel)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${registeredApp}, ${registeredChannel})`
   ).bind(
     e.type, e.pollId, e.path, e.visitorId, e.sessionId,
-    e.country, e.device, e.browser, e.os, e.lang, e.screen, e.referrer, e.extra, nowSec()
+    e.country, e.device, e.browser, e.os, e.lang, e.screen, e.referrer, e.extra, nowSec(), e.source.app, e.source.channel
   ).run();
 }
 
@@ -503,6 +564,7 @@ export async function insertEvent(db: D1Database, e: {
 export async function exportPoll(db: D1Database, pollId: string): Promise<unknown | null> {
   const poll = await getPoll(db, pollId);
   if (!poll) return null;
+  const { owner_browser_hash, owner_link_nonce, ...publicMetadata } = poll;
   const questions = await getQuestions(db, pollId);
   const optionsMap = await getOptionsByQuestionIds(db, questions.map((q) => q.id));
   const { results: responses } = await db.prepare(
@@ -512,7 +574,7 @@ export async function exportPoll(db: D1Database, pollId: string): Promise<unknow
     `SELECT a.* FROM answers a JOIN responses r ON r.id = a.response_id WHERE r.poll_id = ? ORDER BY a.id`
   ).bind(pollId).all();
   return {
-    poll,
+    poll: publicMetadata,
     questions: questions.map((q) => ({ ...q, options: optionsMap.get(q.id) ?? [] })),
     responses,
     answers,

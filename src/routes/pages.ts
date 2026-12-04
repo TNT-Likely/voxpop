@@ -78,6 +78,7 @@ pages.get('/', async (c) => {
 
 async function pollPage(c: PageContext, view: 'poll' | 'results' | 'embed' | 'share') {
   const embed = view === 'embed',
+    appChrome = embed && c.req.query('chrome') === 'app',
     preview = embed && c.req.query('preview') === '1';
   const loc = localeOf(c, !preview),
     l = words(loc),
@@ -177,9 +178,12 @@ async function pollPage(c: PageContext, view: 'poll' | 'results' | 'embed' | 'sh
     questions.some((question) => question.type === 'text')
     ? `<p class="notice">${t(loc, 'creatorTextNotice')}</p>`
     : '';
+  const tail = appChrome
+    ? ''
+    : `<div class="page-tail">${view === 'poll' ? `<a class="text-btn" data-results-link href="${url('/results')}"${visible ? '' : ' hidden'}>${l('结果页', 'Results page')}</a>` : ''}<a class="text-btn" href="${url(view === 'results' && visible ? '/share?poster=results' : '/share')}"${embed ? ' target="_blank" rel="noopener"' : ''}>${l('分享问卷', 'Share poll')}${embed ? ' ↗' : ''}</a></div>`;
   const body = `${embed ? '' : view === 'results' ? `<a class="back" href="${url()}">‹ ${l('返回问卷', 'Back to poll')}</a>` : `<a class="back" href="${localPath('/', loc)}">‹ ${l('问卷广场', 'Explore')}</a>`}<div class="heading"><h1>${esc(title)}</h1>${desc ? `<p>${esc(desc)}</p>` : ''}</div>
   <div class="meta"><span class="status ${closed ? '' : 'open'}">${t(loc, closed ? 'statusClosed' : 'statusOpen')}</span><span>${questions.length} ${l('道题', questions.length === 1 ? 'question' : 'questions')}</span><span>${policy}</span>${p.close_at ? `<span>${t(loc, 'closingOn', { date: fmtDate(p.close_at, loc, true) })}</span>` : ''}</div>${textNotice}<div id="vp-root"><noscript>${t(loc, 'needJs')}</noscript></div>
-  <div class="page-tail">${view === 'poll' ? `<a class="text-btn" data-results-link href="${url('/results')}"${visible ? '' : ' hidden'}>${l('结果页', 'Results page')}</a>` : ''}<a class="text-btn" href="${url(view === 'results' && visible ? '/share?poster=results' : '/share')}"${embed ? ' target="_blank" rel="noopener"' : ''}>${l('分享问卷', 'Share poll')}${embed ? ' ↗' : ''}</a></div><script id="vp-data" type="application/json">${jsonForScript(data)}</script>`;
+  ${tail}<script id="vp-data" type="application/json">${jsonForScript(data)}</script>`;
   return c.html(
     layout({
       title: title + ' · VoxPop',
@@ -189,6 +193,7 @@ async function pollPage(c: PageContext, view: 'poll' | 'results' | 'embed' | 'sh
       path,
       accent,
       embed,
+      appChrome,
       preview,
       width: 'reader',
       og: { title, description: desc, url: canonical },

@@ -110,3 +110,44 @@ export function utcDayStartSec(offsetDays = 0): number {
   const now = Math.floor(Date.now() / 1000);
   return now - (now % 86400) + offsetDays * 86400;
 }
+
+/** 校验 YYYY-MM-DD 合法日期字符串 */
+export function isIsoDay(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const ms = Date.parse(value + 'T00:00:00Z');
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
+}
+
+/** UTC 日期对应的 ISO-8601 自然周标识（如 2026-W49） */
+export function isoWeekKey(day: string): string {
+  const d = new Date(day + 'T00:00:00Z');
+  const dow = d.getUTCDay() || 7; // Mon=1 .. Sun=7
+  d.setUTCDate(d.getUTCDate() + 4 - dow); // shift to Thursday of the same ISO week
+  const yearStart = Date.UTC(d.getUTCFullYear(), 0, 1);
+  const week = Math.ceil(((d.getTime() - yearStart) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(week).padStart(2, '0')}`;
+}
+
+/** 给定当前 UTC 日期，返回最近 N 个自然周（含本周，升序） */
+export function recentIsoWeeks(todayDay: string, count: number): string[] {
+  const baseMs = Date.parse(todayDay + 'T00:00:00Z');
+  const out: string[] = [];
+  for (let i = count - 1; i >= 0; i--) {
+    const d = new Date(baseMs - i * 7 * 86400000).toISOString().slice(0, 10);
+    const key = isoWeekKey(d);
+    if (!out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
+/** 给定当前 UTC 日期，返回最近 N 个自然月（含本月，升序，YYYY-MM） */
+export function recentUtcMonths(todayDay: string, count: number): string[] {
+  const y = Number(todayDay.slice(0, 4));
+  const m = Number(todayDay.slice(5, 7)) - 1;
+  const out: string[] = [];
+  for (let i = count - 1; i >= 0; i--) {
+    const d = new Date(Date.UTC(y, m - i, 1));
+    out.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  return out;
+}

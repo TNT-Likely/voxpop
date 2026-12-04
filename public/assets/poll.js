@@ -72,9 +72,26 @@
     }
   }
 
+  function notifyHost(type) {
+    if (data.preview) return;
+    try {
+      const msg = JSON.stringify({
+        type,
+        pollId: data.id,
+        receipt: typeof data.receipt === 'string' ? data.receipt : '',
+      });
+      if (window.BeePollBridge && typeof window.BeePollBridge.postMessage === 'function') {
+        window.BeePollBridge.postMessage(msg);
+      } else if (window.webkit?.messageHandlers?.BeePollBridge?.postMessage) {
+        window.webkit.messageHandlers.BeePollBridge.postMessage(msg);
+      }
+    } catch {}
+  }
+
   function rememberReceipt(receipt) {
     data.receipt = receipt;
     clearDraft();
+    notifyHost('submitted');
     if (data.preview || data.dedup === 'open') return;
     try {
       localStorage.setItem('vp_voted_' + data.id, typeof receipt === 'string' ? receipt : '1');
@@ -229,6 +246,32 @@
     }
     render(true);
   }
+  function receiptHTML(hasResults) {
+    const checkSvg =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+    const clockSvg =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v4.8l3.2 1.8"/></svg>';
+    const copySvg =
+      '<svg class="copy-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+    const voted = !!data.receipt;
+    const icon = voted ? checkSvg : clockSvg;
+    const receiptId = typeof data.receipt === 'string' ? data.receipt : '';
+    const chip = receiptId
+      ? `<button type="button" class="receipt-chip" data-copy-receipt="${esc(receiptId)}" title="${esc(receiptId)}" aria-label="${esc(text('复制完整回执编号', 'Copy full receipt ID'))}"><span class="receipt-chip-label">${text('回执', 'ID')}</span><code>#${esc(receiptId.slice(0, 8))}</code>${copySvg}</button>`
+      : '';
+    if (hasResults) {
+      const heading = voted ? text('你的答卷已收录', 'Your response is in') : T('statusClosed');
+      const sub = voted ? text('以下为当前实时汇总结果', 'Live aggregate results below') : T('closedBanner');
+      return `<section class="panel receipt-strip ${voted ? 'is-voted' : 'is-closed'}"><span class="receipt-badge sm" aria-hidden="true">${icon}</span><div class="receipt-copy"><h2 tabindex="-1">${heading}</h2><p>${sub}</p></div>${chip}</section>`;
+    }
+    const heading = voted ? text('感谢参与，答卷已收录', 'Thanks for participating') : T('statusClosed');
+    const sub = voted
+      ? data.policy === 'after_close'
+        ? text('投票结果将在截止后统一公开，感谢你的宝贵反馈。', 'Results will be published after the poll closes. Thank you for your feedback.')
+        : text('你的反馈已匿名保存，将用于后续产品改进。', 'Your response has been saved anonymously to help improve the product.')
+      : T('closedBanner');
+    return `<section class="panel receipt-hero ${voted ? 'is-voted' : 'is-closed'}"><div class="receipt-badge" aria-hidden="true">${icon}</div><h2 tabindex="-1">${heading}</h2><p class="receipt-desc">${sub}</p>${chip ? `<div class="receipt-foot">${chip}</div>` : ''}</section>`;
+  }
   function render(focusReceipt = false) {
     form?.dispose();
     form = null;
@@ -237,12 +280,11 @@
       locked = !!data.receipt || data.closed;
     let html = '';
     if (locked) clearDraft();
-    if (locked)
-      html += `<section class="panel receipt"><span class="seal" aria-hidden="true">${data.receipt ? '✓' : '◷'}</span><div><h2 tabindex="-1">${data.receipt ? text('你的答卷已收录', 'Your response is in') : T('statusClosed')}</h2><p>${typeof data.receipt === 'string' ? text('答卷编号 ', 'Response ') + esc(data.receipt) : T(data.receipt ? 'alreadySubmitted' : 'closedBanner')}</p></div></section>`;
+    if (locked) html += receiptHTML(!!data.results);
     if (!locked && data.view !== 'results') html += '<div id="poll-form"></div>';
     if (data.results) html += '<section id="poll-results">' + resultsHTML(data.results) + '</section>';
-    else if (locked || data.view === 'results')
-      html += `<p class="notice">${data.policy === 'after_close' ? T('resultsHiddenNotice') : data.receipt ? T('resultsHidden') : text('提交答卷后即可查看结果。', 'Submit your response to see the results.')}</p>`;
+    else if (!locked && data.view === 'results')
+      html += `<p class="notice">${data.policy === 'after_close' ? T('resultsHiddenNotice') : text('提交答卷后即可查看结果。', 'Submit your response to see the results.')}</p>`;
     if (!locked && data.view === 'results')
       html += `<a class="btn" href="${esc(href('/p/' + data.id))}">${text('打开问卷', 'Open poll')}</a>`;
     root.innerHTML = html + '<output class="feedback" aria-live="polite"></output>';
@@ -272,7 +314,7 @@
       refreshTimer = setInterval(() => {
         if (auto && !document.hidden) refresh(false);
       }, 30000);
-    if (focusReceipt) root.querySelector('.receipt h2')?.focus();
+    if (focusReceipt) root.querySelector('.receipt-hero h2, .receipt-strip h2, .receipt h2')?.focus();
   }
   document.addEventListener('change', (event) => {
     if (!event.target.matches('[data-auto]')) return;
@@ -282,6 +324,33 @@
     } catch {}
   });
   document.addEventListener('click', async (event) => {
+    const copyBtn = event.target.closest('[data-copy-receipt]');
+    if (copyBtn) {
+      const value = copyBtn.getAttribute('data-copy-receipt') || '';
+      if (value) {
+        try {
+          if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(value);
+          else {
+            const ta = Object.assign(document.createElement('textarea'), { value, style: 'position:fixed;opacity:0' });
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+          }
+          const label = copyBtn.querySelector('.receipt-chip-label');
+          if (label) {
+            const prev = label.textContent;
+            label.textContent = text('已复制', 'Copied');
+            clearTimeout(copyBtn._t);
+            copyBtn._t = setTimeout(() => {
+              label.textContent = prev;
+            }, 1800);
+          }
+          info(text('已复制完整回执编号', 'Full receipt ID copied'));
+        } catch {}
+      }
+      return;
+    }
     if (event.target.closest('[data-refresh]')) {
       refresh(true);
       return;

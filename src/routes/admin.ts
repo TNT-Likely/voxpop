@@ -9,11 +9,11 @@ import { parsePollInput } from '../lib/parse';
 import { runDailyRollup } from '../lib/cron';
 import {
   addRegistry, adminListPolls, buildResults, createPoll, dashboardStats, deletePoll, deleteRegistry,
-  exportPoll, exportPollCsv, getAppSourceCounts, getBreakdown, getCrossAnalysis, getDailySeries, getOptionsByQuestionIds,
+  exportAppActivityCsv, exportPoll, exportPollCsv, getAppActivityReport, getAppSourceCounts, getBreakdown, getCrossAnalysis, getDailySeries, getOptionsByQuestionIds,
   getPoll, getPollPageviews, getQuestions, listRegistry, pick, setPollStatus, setPollVisibility,
 } from '../lib/db';
 import { curPath, editorPage } from './pages';
-import { dashboardHtml, dateValue, detailHtml, loginFormRaw, registryHtml, reportPath, settingsHtml, tags, type ReportTab } from './admin-views';
+import { appActivityHtml, dashboardHtml, dateValue, detailHtml, loginFormRaw, registryHtml, reportPath, settingsHtml, tags, type ReportTab } from './admin-views';
 import { audienceHtml, distributionHtml, resultsHtml } from './admin-report';
 
 type AdminEnv = { Bindings: Env };
@@ -38,7 +38,7 @@ async function isAdmin(c: AdminContext) {
 function destination(c: AdminContext, value: unknown) {
   if (typeof value !== 'string' || !value.startsWith('/admin') || value.length > 2048) return '/admin';
   const u = new URL(value, c.req.url);
-  if (u.origin !== new URL(c.req.url).origin || !/^\/admin(?:\/(?:new|registry|p\/[a-zA-Z0-9_-]{1,64}))?$/.test(u.pathname)) return '/admin';
+  if (u.origin !== new URL(c.req.url).origin || !/^\/admin(?:\/(?:new|registry|apps|p\/[a-zA-Z0-9_-]{1,64}))?$/.test(u.pathname)) return '/admin';
   u.searchParams.delete('next');
   return u.pathname + u.search;
 }
@@ -146,6 +146,39 @@ admin.post('/api/admin/polls', async c => {
     if (id && await getPoll(db, id)) return c.json({ ok: true, id });
     throw e;
   }
+});
+
+function appActivityParams(q: Record<string, string | undefined>) {
+  const app = isAppTag(q.app) ? q.app : '';
+  const channel = isAppTag(q.channel) ? q.channel : '';
+  const os = q.os && ['iOS', 'Android', 'Other'].includes(q.os) ? q.os : '';
+  const days = q.days === '90' ? 90 : q.days === '30' ? 30 : q.days === '14' ? 14 : 7;
+  return { app, channel, os, days };
+}
+
+admin.get('/admin/apps', async c => {
+  const loc = localeOf(c), params = appActivityParams(c.req.query());
+  const [report, reg] = await Promise.all([
+    getAppActivityReport(c.env.DB, { ...params, locale: loc }),
+    registry(c.env.DB, loc),
+  ]);
+  return c.html(layout({
+    title: words(loc)('应用活度', 'App activity') + ' · VoxPop',
+    body: appActivityHtml(loc, report, reg, params),
+    locale: loc,
+    path: curPath(c),
+    head: assets,
+  }));
+});
+
+admin.get('/admin/apps/export', async c => {
+  const loc = localeOf(c), params = appActivityParams(c.req.query());
+  const csv = await exportAppActivityCsv(c.env.DB, { ...params, locale: loc });
+  const suffix = [params.app || 'all', params.os || '', params.channel || '', `${params.days}d`].filter(Boolean).join('-');
+  return c.body(csv, 200, {
+    'content-type': 'text/csv; charset=utf-8',
+    'content-disposition': `attachment; filename="voxpop-app-activity-${suffix}.csv"`,
+  });
 });
 
 admin.get('/admin/registry', async c => {

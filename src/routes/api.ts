@@ -4,7 +4,8 @@ import type { AppSource, Env } from '../types';
 import { clampInt, creationId, hmacHex, isAppTag, isClosed, isMetricKey, isMetricValue } from '../lib/util';
 import {
   buildResults, countRecentByCreator, createPoll, getOptionsByQuestionIds, getPoll, getQuestions,
-  hasResponded, insertEvent, listForAppFeed, respondToPoll,
+  hasResponded, insertEvent, listForAppFeed, recordAppPollFetch, respondToPoll,
+  type AppBackfillDay, type AppClientStats,
 } from '../lib/db';
 import { ensureVid, voterHash } from '../lib/identity';
 import { challengeError } from '../lib/turnstile';
@@ -270,8 +271,56 @@ api.post('/api/public/polls', async (c) => {
   }
 });
 
+function detectAppOs(channel: string, ua: string): 'iOS' | 'Android' | 'Other' {
+  if (channel === 'appstore' || channel === 'ipa') return 'iOS';
+  if (channel === 'apk' || channel === 'googleplay') return 'Android';
+  if (/iPhone|iPad|iPod|Darwin|CFNetwork/i.test(ua)) return 'iOS';
+  if (/Android/i.test(ua)) return 'Android';
+  return 'Other';
+}
+
+function parseAppClientStats(c: { req: { query: (k: string) => string | undefined } }): AppClientStats | undefined {
+  const ndRaw = c.req.query('nd');
+  const nwRaw = c.req.query('nw');
+  const nmRaw = c.req.query('nm');
+  const opensRaw = c.req.query('opens');
+  const backfillRaw = c.req.query('backfill');
+  if (
+    ndRaw === undefined &&
+    nwRaw === undefined &&
+    nmRaw === undefined &&
+    opensRaw === undefined &&
+    backfillRaw === undefined
+  ) {
+    return undefined;
+  }
+  const flag = (v: string | undefined): 0 | 1 => (v === '1' ? 1 : 0);
+  const opens = clampInt(opensRaw, 0, 100, 0);
+  const backfill: AppBackfillDay[] = [];
+  if (backfillRaw) {
+    for (const part of backfillRaw.split(',').slice(0, 6)) {
+      const m = /^(\d{4}-\d{2}-\d{2}):(\d{1,3}):([01])$/.exec(part.trim());
+      if (!m) continue;
+      backfill.push({
+        day: m[1],
+        opens: Math.min(100, Number(m[2])),
+        newDay: m[3] === '1' ? 1 : 0,
+      });
+    }
+  }
+  return {
+    newDay: flag(ndRaw),
+    newWeek: flag(nwRaw),
+    newMonth: flag(nmRaw),
+    opens,
+    backfill: backfill.length ? backfill : undefined,
+  };
+}
+
 // App 发现接口：按 应用×渠道 拉取进行中的投票（供 App 内提示横幅使用）
 // app / channel 均为部署方自定义标签（BeeCount 预设渠道：appstore / ipa / apk / googleplay）
+// 启用 APP_METRICS_ENABLED 后，方案 B 用本地周期标记（nd/nw/nm/opens/backfill）做匿名聚合；
+// 旧版客户端未带参数时自动回退至按日轮换 HMAC 估算日活，保持向后兼容。
 api.get('/api/app/polls', async (c) => {
   const app = (c.req.query('app') ?? '').trim().toLowerCase();
   const channel = (c.req.query('channel') ?? '').trim().toLowerCase();
@@ -281,24 +330,49 @@ api.get('/api/app/polls', async (c) => {
   const limit = clampInt(c.req.query('limit'), 1, 50, 10);
   const offset = clampInt(c.req.query('offset'), 0, 100000, 0);
   const rows = await listForAppFeed(c.env.DB, app, channel, limit, offset);
+  if (c.env.APP_METRICS_ENABLED === 'true' && app && offset === 0) {
+    const day = new Date().toISOString().slice(0, 10);
+    const ua = c.req.header('User-Agent') ?? '';
+    const os = detectAppOs(channel, ua);
+    const clientStats = parseAppClientStats(c);
+    const record = (async () => {
+      if (clientStats) {
+        await recordAppPollFetch(c.env.DB, { day, app, channel, os, clientStats });
+      } else {
+        const ip = c.req.header('CF-Connecting-IP') ?? '0.0.0.0';
+        const dayHash = await hmacHex(c.env.SERVER_SALT || 'voxpop', `app-day|${day}|${app}|${channel}|${ip}|${ua}`);
+        await recordAppPollFetch(c.env.DB, { day, app, channel, os, dayHash });
+      }
+    })().catch(() => {});
+    try {
+      c.executionCtx.waitUntil(record);
+    } catch {
+      await record;
+    }
+  }
   const locale = localeOf(c, false);
   const origin = new URL(c.req.url).origin;
   const polls = rows.map((p) => {
-    let url = `${origin}/p/${p.id}?src=app&lang=${locale}`;
-    if (app) url += '&app=' + encodeURIComponent(app);
-    if (channel) url += '&channel=' + encodeURIComponent(channel);
-    if (p.accent) url += '&accent=' + p.accent.replace('#', '');
+    const suffix = (base: string, extra = '') => {
+      let u = `${origin}${base}/${p.id}?src=app&lang=${locale}${extra}`;
+      if (app) u += '&app=' + encodeURIComponent(app);
+      if (channel) u += '&channel=' + encodeURIComponent(channel);
+      if (p.accent) u += '&accent=' + p.accent.replace('#', '');
+      return u;
+    };
     return {
       id: p.id,
       title: pick(locale, p.title, p.title_en),
       description: pick(locale, p.description, p.description_en),
-      url,
+      url: suffix('/p'),
+      embedUrl: suffix('/embed', '&chrome=app'),
+      targeted: Boolean(p.targeted),
       closeAt: p.close_at ?? undefined,
       accent: p.accent || undefined,
     };
   });
   c.header('Access-Control-Allow-Origin', '*');
-  c.header('Cache-Control', c.req.query('lang') === locale ? 'public, max-age=60' : 'private, no-store');
+  c.header('Cache-Control', 'private, no-store');
   c.header('Vary', 'Accept-Language, Cookie');
   return c.json({ app: app || undefined, channel: channel || undefined, polls });
 });

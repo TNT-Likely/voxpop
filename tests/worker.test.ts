@@ -6,6 +6,7 @@ import { Miniflare } from 'miniflare';
 import { unstable_splitSqlQuery } from 'wrangler';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { getAppSourceCounts, getCrossAnalysis, getDailySeries, getPoll, getPollPageviews, type ResultsPayload } from '../src/lib/db';
+import { api } from '../src/routes/api';
 
 const origin = 'https://voxpop.test';
 const password = 'local-regression-admin';
@@ -75,7 +76,7 @@ beforeAll(async () => {
   workerCode = bundle.outputFiles[0].text;
   worker = new Miniflare({
     modules: true, script: workerCode, compatibilityDate: '2025-10-01',
-    cf: false, cache: true, d1Databases: ['DB'], bindings: { ADMIN_KEY: password, SERVER_SALT: 'local-regression-salt' },
+    cf: false, cache: true, d1Databases: ['DB'], bindings: { ADMIN_KEY: password, SERVER_SALT: 'local-regression-salt', APP_METRICS_ENABLED: 'true' },
     outboundService: () => new Response('External fetch disabled in local tests', { status: 502 }),
   });
   db = await worker.getD1Database('DB');
@@ -512,4 +513,175 @@ it('runs both independent rollups from one scheduled event through the demo main
   } finally {
     await pair.dispose();
   }
+});
+
+it('orders targeted polls first, renders chrome=app cleanly, and aggregates passive app activity without raw IPs', async () => {
+  await db.batch([
+    db.prepare('DELETE FROM app_seen_daily'),
+    db.prepare('DELETE FROM app_metrics_daily'),
+  ]);
+  const targetedId = await createAdminPoll({
+    title: 'iOS 收费调研', titleEn: 'iOS Pricing', apps: 'beecount', channels: 'appstore', visibility: 'unlisted',
+  });
+  const universalId = await createAdminPoll({
+    title: '通用体验打分', titleEn: 'Universal Rating', apps: 'beecount', channels: '', visibility: 'listed',
+  });
+
+  // Same iOS device calls twice on same day -> 2 requests, 1 est_dau
+  for (let i = 0; i < 2; i++) {
+    const res = await fetchPage('/api/app/polls?app=beecount&channel=appstore&lang=zh', {
+      headers: { 'CF-Connecting-IP': '198.51.100.11', 'User-Agent': 'BeeCount/4.1 iOS' },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('private, no-store');
+    const body = await res.json() as { polls: { id: string; embedUrl: string; targeted: boolean }[] };
+    const idxTargeted = body.polls.findIndex(p => p.id === targetedId);
+    const idxUniversal = body.polls.findIndex(p => p.id === universalId);
+    expect(idxTargeted).toBeGreaterThanOrEqual(0);
+    expect(idxUniversal).toBeGreaterThan(idxTargeted);
+    expect(body.polls[idxTargeted].targeted).toBe(true);
+    expect(body.polls[idxUniversal].targeted).toBe(false);
+    const embedUrl = new URL(body.polls[idxTargeted].embedUrl);
+    expect(embedUrl.pathname).toBe('/embed/' + targetedId);
+    expect(embedUrl.searchParams.get('chrome')).toBe('app');
+    expect(embedUrl.searchParams.get('channel')).toBe('appstore');
+  }
+  // Second iOS device + one Android APK device
+  expect((await fetchPage('/api/app/polls?app=beecount&channel=appstore&lang=zh', {
+    headers: { 'CF-Connecting-IP': '198.51.100.12', 'User-Agent': 'BeeCount/4.1 iOS' },
+  })).status).toBe(200);
+  const apkRes = await fetchPage('/api/app/polls?app=beecount&channel=apk&lang=zh', {
+    headers: { 'CF-Connecting-IP': '198.51.100.21', 'User-Agent': 'BeeCount/4.1 Android' },
+  });
+  expect(apkRes.status).toBe(200);
+  const apkBody = await apkRes.json() as { polls: { id: string }[] };
+  expect(apkBody.polls.map(p => p.id)).not.toContain(targetedId);
+  expect(apkBody.polls.map(p => p.id)).toContain(universalId);
+
+  // Unregistered app or channel must NOT pollute passive metrics
+  expect((await fetchPage('/api/app/polls?app=unregistered&channel=apk')).status).toBe(200);
+  expect((await fetchPage('/api/app/polls?app=beecount&channel=bogus')).status).toBe(200);
+
+  // chrome=app strips embed toolbar and external share tail
+  const embedHtml = await (await fetchPage(`/embed/${targetedId}?src=app&chrome=app&lang=zh`)).text();
+  expect(embedHtml).not.toContain('embed-display');
+  expect(embedHtml).not.toContain('page-tail');
+  expect(embedHtml).not.toContain('/share');
+
+  const rows = (await db.prepare(
+    'SELECT app, channel, os, requests, est_dau FROM app_metrics_daily ORDER BY channel'
+  ).all()).results;
+  expect(rows).toEqual([
+    { app: 'beecount', channel: 'apk', os: 'Android', requests: 1, est_dau: 1 },
+    { app: 'beecount', channel: 'appstore', os: 'iOS', requests: 3, est_dau: 2 },
+  ]);
+
+  // Verify no raw IP is stored in app_seen_daily
+  const seenHashes = (await db.prepare('SELECT day_hash FROM app_seen_daily').all()).results as { day_hash: string }[];
+  expect(seenHashes).toHaveLength(3);
+  for (const row of seenHashes) {
+    expect(row.day_hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(row.day_hash).not.toContain('198.51.100');
+  }
+
+  // Admin /admin/apps requires auth and renders report
+  expect((await fetchPage('/admin/apps')).status).toBe(302);
+  const adminApps = await fetchPage('/admin/apps?app=beecount&days=7&lang=zh', asAdmin());
+  expect(adminApps.status).toBe(200);
+  const adminHtml = await adminApps.text();
+  expect(adminHtml).toContain('应用活度');
+  expect(adminHtml).toContain('67 : 33');
+  expect(adminHtml).toContain('App Store');
+
+  // Cron prunes stale app_seen_daily (>2 days old) while preserving app_metrics_daily
+  await db.prepare(
+    "INSERT INTO app_seen_daily(day, app, channel, os, day_hash) VALUES('2020-01-01', 'beecount', 'apk', 'Android', 'oldhash')"
+  ).run();
+  const cronRes = await post('/admin/cron/run', {}, adminCookie);
+  expect(cronRes.status).toBe(200);
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM app_seen_daily WHERE day='2020-01-01'").first('n')).toBe(0);
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_metrics_daily').first('n')).toBe(2);
+});
+
+it('returns the app poll feed without writing activity when metrics are disabled', async () => {
+  const pollId = await createAdminPoll({ apps: 'beecount', channels: 'appstore' });
+  const activityTables = ['app_metrics_daily', 'app_metrics_period', 'app_seen_daily'];
+  async function readActivity() {
+    const results = await db.batch(activityTables.map((table) => db.prepare(`SELECT * FROM ${table}`)));
+    return results.map((result) => result.results);
+  }
+  const before = await readActivity();
+  const env = { DB: db, ADMIN_KEY: password, SERVER_SALT: 'local-regression-salt', APP_METRICS_ENABLED: 'false' };
+  const feed = origin + '/api/app/polls?app=beecount&channel=appstore';
+  for (const suffix of ['', '&nd=1&nw=1&nm=1&opens=1']) {
+    const response = await api.fetch(new Request(feed + suffix), env);
+    expect(response.status).toBe(200);
+    const body = await response.json() as { polls: { id: string }[] };
+    expect(body.polls.map((poll) => poll.id)).toContain(pollId);
+  }
+  expect(await readActivity()).toEqual(before);
+});
+
+it('records zero-ID Scheme B DAU/WAU/MAU, daily opens, offline backfill, filters and CSV export', async () => {
+  await db.prepare('DELETE FROM app_metrics_daily').run();
+  await db.prepare('DELETE FROM app_metrics_period').run();
+  await db.prepare('DELETE FROM app_seen_daily').run();
+
+  const todayMs = Math.floor(Date.now() / 86400000) * 86400000;
+  const yesterday = new Date(todayMs - 86400000).toISOString().slice(0, 10);
+  const tooOld = new Date(todayMs - 14 * 86400000).toISOString().slice(0, 10);
+
+  // First sync from an iOS App Store client: new day/week/month, 3 opens today, 4 offline opens yesterday (+ rejected 14d-old backfill)
+  const res1 = await fetchPage(
+    `/api/app/polls?app=beecount&channel=appstore&nd=1&nw=1&nm=1&opens=3&backfill=${yesterday}:4:1,${tooOld}:9:1`,
+    { headers: { 'CF-Connecting-IP': '198.51.100.77' } }
+  );
+  expect(res1.status).toBe(200);
+
+  // Second sync same day from same client: nd=0, nw=0, nm=0, 2 additional opens
+  expect((await fetchPage('/api/app/polls?app=beecount&channel=appstore&nd=0&nw=0&nm=0&opens=2')).status).toBe(200);
+
+  // Android APK client: new day/week/month, 5 opens
+  expect((await fetchPage('/api/app/polls?app=beecount&channel=apk&nd=1&nw=1&nm=1&opens=5')).status).toBe(200);
+
+  // Scheme B must NEVER touch app_seen_daily
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_seen_daily').first('n')).toBe(0);
+
+  // Check daily aggregation (including yesterday's offline backfill, excluding 14d-old entry)
+  const daily = (await db.prepare(
+    'SELECT day, channel, os, requests, est_dau, opens FROM app_metrics_daily ORDER BY day, channel'
+  ).all()).results as { day: string; channel: string; os: string; requests: number; est_dau: number; opens: number }[];
+  const today = new Date(todayMs).toISOString().slice(0, 10);
+  expect(daily).toEqual([
+    { day: yesterday, channel: 'appstore', os: 'iOS', requests: 0, est_dau: 1, opens: 4 },
+    { day: today, channel: 'apk', os: 'Android', requests: 1, est_dau: 1, opens: 5 },
+    { day: today, channel: 'appstore', os: 'iOS', requests: 2, est_dau: 1, opens: 5 },
+  ]);
+
+  // Check monthly MAU & opens (includes backfilled opens)
+  const monthKey = today.slice(0, 7);
+  const monthly = (await db.prepare(
+    "SELECT channel, active, opens, requests FROM app_metrics_period WHERE granularity='month' AND period=? ORDER BY channel"
+  ).bind(monthKey).all()).results;
+  const expectedAppstoreMonthOpens = yesterday.slice(0, 7) === monthKey ? 9 : 5;
+  expect(monthly).toEqual([
+    { channel: 'apk', active: 1, opens: 5, requests: 1 },
+    { channel: 'appstore', active: 1, opens: expectedAppstoreMonthOpens, requests: 2 },
+  ]);
+
+  // Dashboard filters by OS & channel and renders WAU/MAU/opens sections
+  const iosHtml = await (await fetchPage('/admin/apps?app=beecount&os=iOS&days=30&lang=zh', asAdmin())).text();
+  expect(iosHtml).toContain('月活走势（MAU · 近 6 个月）');
+  expect(iosHtml).toContain('周活走势（WAU · 近 8 周）');
+  expect(iosHtml).toContain('导出 CSV ↓');
+
+  // CSV export requires auth and returns filtered rows
+  expect((await fetchPage('/admin/apps/export')).status).toBe(401);
+  const csvRes = await fetchPage('/admin/apps/export?app=beecount&os=iOS&days=7&lang=en', asAdmin());
+  expect(csvRes.status).toBe(200);
+  const csvText = await csvRes.text();
+  expect(csvText).toContain('Date (UTC),App,Platform,Channel,DAU,Opens,Opens/DAU,Requests');
+  expect(csvText).toContain(`${today},beecount,iOS,appstore,1,5,5.0,2`);
+  expect(csvText).toContain(`${yesterday},beecount,iOS,appstore,1,4,4.0,0`);
+  expect(csvText).not.toContain(',apk,');
 });

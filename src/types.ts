@@ -10,6 +10,7 @@ export type Env = {
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   SAMPLE_RATE?: string;
+  APP_METRICS_ENABLED?: string;
 };
 
 export type QuestionType = 'single' | 'multi' | 'cascade' | 'text';

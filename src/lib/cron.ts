@@ -1,4 +1,5 @@
 import type { Env } from '../types';
+import { APP_ACTIVITY_BACKFILL_DAYS } from './util';
 
 const DAY = 86400;
 /** 原始事件明细保留天数，超过后由 Cron 清理（日聚合表永久保留） */
@@ -30,6 +31,8 @@ export async function runDailyRollup(env: Env): Promise<{ from: string; aggregat
   const prune = db.prepare('DELETE FROM events WHERE ts < ?').bind(todayStart - EVENT_RETENTION_DAYS * DAY);
   const seenCutoff = new Date(dayStartSec(-2) * 1000).toISOString().slice(0, 10);
   const pruneSeen = db.prepare('DELETE FROM app_seen_daily WHERE day < ?').bind(seenCutoff);
+  const receiptCutoff = new Date((todayStart - APP_ACTIVITY_BACKFILL_DAYS * DAY) * 1000).toISOString().slice(0, 10);
+  const pruneReceipts = db.prepare('DELETE FROM app_activity_receipts WHERE day < ?').bind(receiptCutoff);
   if (startSec < todayStart) {
     const aggregate = db.prepare(
       `INSERT OR REPLACE INTO event_daily (day, poll_id, type, country, device, browser, os, pv, uv)
@@ -40,10 +43,10 @@ export async function runDailyRollup(env: Env): Promise<{ from: string; aggregat
        GROUP BY day, poll_id, type, country, device, browser, os`
     ).bind(startSec, todayStart);
     // 清理与归档在同一个 D1 事务内，以免丢失超过保留期的未归档记录。
-    const [agg, pruned] = await db.batch([aggregate, prune, pruneSeen]);
+    const [agg, pruned] = await db.batch([aggregate, prune, pruneSeen, pruneReceipts]);
     return { from: fromDate, aggregated: agg.meta.changes ?? 0, pruned: pruned.meta.changes ?? 0 };
   }
   // 今天尚未结束，无可聚合的新数据；仍执行一次清理兜底
-  const [pruned] = await db.batch([prune, pruneSeen]);
+  const [pruned] = await db.batch([prune, pruneSeen, pruneReceipts]);
   return { from: fromDate, aggregated: 0, pruned: pruned.meta.changes ?? 0 };
 }

@@ -52,7 +52,7 @@
       "name": "voxpop",
       "d1_databases": [{ "binding": "DB", "database_name": "voxpop", "database_id": "e97ec696-c969-4329-97e5-6f78c20a6b27" }],
       "services": [{ "binding": "DEMO_MAINTENANCE", "service": "voxpop-demo", "entrypoint": "DailyMaintenance" }],
-      "vars": { "SAMPLE_RATE": "1.0", "TURNSTILE_SITE_KEY": "0x4AAAAAAFpzG4Y9x81SH7Pr", "APP_METRICS_ENABLED": "false" },
+      "vars": { "SAMPLE_RATE": "1.0", "TURNSTILE_SITE_KEY": "0x4AAAAAAFpzG4Y9x81SH7Pr", "APP_METRICS_ENABLED": "true" },
       "ratelimits": [
         { "name": "RL", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } },
         { "name": "RL_LOGIN", "namespace_id": "1002", "simple": { "limit": 5, "period": 60 } }

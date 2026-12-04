@@ -2,7 +2,7 @@ import type {
   AnswerInput, AppSource, Env, OptionRow, PollInput, PollRow, QuestionRow, RespondDims,
 } from '../types';
 import {
-  genId, isIsoDay, isMetricKey, isMetricValue, isoWeekKey, nowSec,
+  APP_ACTIVITY_BACKFILL_DAYS, genId, hmacHex, isMetricKey, isMetricValue, isoWeekKey, nowSec,
   recentIsoWeeks, recentUtcMonths, utcDayStartSec,
 } from './util';
 
@@ -218,150 +218,86 @@ export async function listForAppFeed(db: D1Database, app: string, channel: strin
   return (results ?? []) as unknown as AppFeedPoll[];
 }
 
-/**
- * 被动记录一次 App 投票发现请求（仅限已在 registry 注册的 app/channel）。
- * 使用按天轮换的不可逆 HMAC 摘要去重，不落库原始 IP/UA，且通过主键约束保证并发去重原子性。
- */
-export interface AppBackfillDay {
+export interface AppActivityCounts {
   day: string;
   opens: number;
-  newDay: 0 | 1;
+  newDay: number;
+  newWeek: number;
+  newMonth: number;
 }
 
-export interface AppClientStats {
-  newDay: 0 | 1;
-  newWeek: 0 | 1;
-  newMonth: 0 | 1;
-  opens: number;
-  backfill?: AppBackfillDay[];
-}
-
-export interface AppPollFetchEntry {
-  day: string;
+interface AppActivityBatch {
+  id: string;
+  days: AppActivityCounts[];
   app: string;
   channel: string;
   os: string;
-  /** 仅在旧版客户端未提供 Scheme B 客户端周期标记时使用的日轮换 HMAC 兜底值 */
-  dayHash?: string;
-  /** 方案 B（零 ID）：由客户端本地维护自然日/周/月标记与离线打开计数，服务端只做匿名数字累加 */
-  clientStats?: AppClientStats;
 }
 
-/**
- * 被动记录一次 App 投票发现请求（GET /api/app/polls），仅统计已注册应用与渠道。
- * - 方案 B（推荐）：客户端上报非识别性周期标记（nd/nw/nm）与本地打开次数（含离线补报），服务端不触碰 IP/UA，直接原子累加。
- * - 兼容模式（旧版客户端）：使用按天轮换的不可逆 HMAC 摘要去重，不落库原始 IP/UA。
- */
-export async function recordAppPollFetch(
-  db: D1Database,
-  entry: AppPollFetchEntry
-): Promise<boolean> {
-  if (!entry.app || !isIsoDay(entry.day)) return false;
-  const regApp = await db.prepare("SELECT 1 AS ok FROM registry WHERE kind = 'app' AND slug = ? LIMIT 1")
-    .bind(entry.app).first<{ ok: number }>();
-  if (!regApp) return false;
-  let channel = '';
-  if (entry.channel) {
-    const regChannel = await db.prepare("SELECT 1 AS ok FROM registry WHERE kind = 'channel' AND slug = ? LIMIT 1")
-      .bind(entry.channel).first<{ ok: number }>();
-    if (!regChannel) return false;
-    channel = entry.channel;
-  }
+/** 确认与汇总写入同一个 D1 事务。相同批次重试时只返回已有确认。 */
+export async function recordAppActivity(db: D1Database, batch: AppActivityBatch): Promise<boolean> {
+  const { id, days, app, channel, os } = batch;
+  const todayStart = utcDayStartSec();
+  const today = new Date(todayStart * 1000).toISOString().slice(0, 10);
+  const cutoff = new Date((todayStart - APP_ACTIVITY_BACKFILL_DAYS * 86400) * 1000).toISOString().slice(0, 10);
+  const latestDay = days[days.length - 1].day;
+  if (latestDay > today || latestDay < cutoff) return false;
 
-  const weekKey = isoWeekKey(entry.day);
-  const monthKey = entry.day.slice(0, 7);
+  const registered = await db.prepare(
+    `SELECT 1 FROM registry WHERE kind = 'app' AND slug = ?
+     AND (? = '' OR EXISTS (SELECT 1 FROM registry WHERE kind = 'channel' AND slug = ?))`
+  ).bind(app, channel, channel).first();
+  if (!registered) return false;
 
-  if (entry.clientStats) {
-    const cs = entry.clientStats;
-    const todayOpens = Math.min(100, Math.max(0, Math.floor(cs.opens || 0)));
-    const stmts: D1PreparedStatement[] = [
-      db.prepare(
-        `INSERT INTO app_metrics_daily (day, app, channel, os, requests, est_dau, opens)
-         VALUES (?, ?, ?, ?, 1, ?, ?)
-         ON CONFLICT(day, app, channel, os)
-         DO UPDATE SET requests = requests + 1, est_dau = est_dau + excluded.est_dau, opens = opens + excluded.opens`
-      ).bind(entry.day, entry.app, channel, entry.os, cs.newDay, todayOpens),
-      db.prepare(
-        `INSERT INTO app_metrics_period (granularity, period, app, channel, os, active, opens, requests)
-         VALUES ('week', ?, ?, ?, ?, ?, ?, 1)
-         ON CONFLICT(granularity, period, app, channel, os)
-         DO UPDATE SET active = active + excluded.active, opens = opens + excluded.opens, requests = requests + 1`
-      ).bind(weekKey, entry.app, channel, entry.os, cs.newWeek, todayOpens),
-      db.prepare(
-        `INSERT INTO app_metrics_period (granularity, period, app, channel, os, active, opens, requests)
-         VALUES ('month', ?, ?, ?, ?, ?, ?, 1)
-         ON CONFLICT(granularity, period, app, channel, os)
-         DO UPDATE SET active = active + excluded.active, opens = opens + excluded.opens, requests = requests + 1`
-      ).bind(monthKey, entry.app, channel, entry.os, cs.newMonth, todayOpens),
-    ];
+  const fingerprint = await hmacHex(id, JSON.stringify([app, channel, os, days]));
+  const statements = [
+    db.prepare('INSERT INTO app_activity_receipts (day, batch_id, fingerprint) VALUES (?, ?, ?)')
+      .bind(latestDay, id, fingerprint),
+  ];
+  const daily = db.prepare(
+    `INSERT INTO app_metrics_daily (day, app, channel, os, requests, est_dau, opens)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(day, app, channel, os)
+     DO UPDATE SET requests = requests + excluded.requests,
+                   est_dau = est_dau + excluded.est_dau, opens = opens + excluded.opens`
+  );
+  const period = db.prepare(
+    `INSERT INTO app_metrics_period (granularity, period, app, channel, os, active, opens, requests)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(granularity, period, app, channel, os)
+     DO UPDATE SET active = active + excluded.active, opens = opens + excluded.opens,
+                   requests = requests + excluded.requests`
+  );
 
-    const todayMs = Date.parse(entry.day + 'T00:00:00Z');
-    const seenBackfillDays = new Set<string>();
-    for (const item of (cs.backfill ?? []).slice(0, 6)) {
-      if (!isIsoDay(item.day) || seenBackfillDays.has(item.day)) continue;
-      const diffDays = Math.round((todayMs - Date.parse(item.day + 'T00:00:00Z')) / 86400000);
-      if (diffDays < 1 || diffDays > 7) continue;
-      seenBackfillDays.add(item.day);
-      const bOpens = Math.min(100, Math.max(0, Math.floor(item.opens || 0)));
-      const bNewDay = item.newDay ? 1 : 0;
-      if (bOpens === 0 && bNewDay === 0) continue;
-      stmts.push(
-        db.prepare(
-          `INSERT INTO app_metrics_daily (day, app, channel, os, requests, est_dau, opens)
-           VALUES (?, ?, ?, ?, 0, ?, ?)
-           ON CONFLICT(day, app, channel, os)
-           DO UPDATE SET est_dau = est_dau + excluded.est_dau, opens = opens + excluded.opens`
-        ).bind(item.day, entry.app, channel, entry.os, bNewDay, bOpens)
-      );
-      if (bOpens > 0) {
-        stmts.push(
-          db.prepare(
-            `INSERT INTO app_metrics_period (granularity, period, app, channel, os, active, opens, requests)
-             VALUES ('week', ?, ?, ?, ?, 0, ?, 0)
-             ON CONFLICT(granularity, period, app, channel, os)
-             DO UPDATE SET opens = opens + excluded.opens`
-          ).bind(isoWeekKey(item.day), entry.app, channel, entry.os, bOpens),
-          db.prepare(
-            `INSERT INTO app_metrics_period (granularity, period, app, channel, os, active, opens, requests)
-             VALUES ('month', ?, ?, ?, ?, 0, ?, 0)
-             ON CONFLICT(granularity, period, app, channel, os)
-             DO UPDATE SET opens = opens + excluded.opens`
-          ).bind(item.day.slice(0, 7), entry.app, channel, entry.os, bOpens)
-        );
-      }
+  // A retry can cross the daily cutoff. Keep period activity if a newer day in that period still qualifies.
+  const expiredWeeks = new Set<string>();
+  const expiredMonths = new Set<string>();
+  for (const item of days) {
+    const week = isoWeekKey(item.day);
+    const month = item.day.slice(0, 7);
+    if (item.day < cutoff) {
+      if (item.newWeek) expiredWeeks.add(week);
+      if (item.newMonth) expiredMonths.add(month);
+      continue;
     }
-    await db.batch(stmts);
-    return true;
+    const requests = Number(item.day === latestDay);
+    const weekActive = Number(expiredWeeks.delete(week) || item.newWeek);
+    const monthActive = Number(expiredMonths.delete(month) || item.newMonth);
+    statements.push(
+      daily.bind(item.day, app, channel, os, requests, item.newDay, item.opens),
+      period.bind('week', week, app, channel, os, weekActive, item.opens, requests),
+      period.bind('month', month, app, channel, os, monthActive, item.opens, requests),
+    );
   }
-
-  // Legacy fallback: daily-rotated HMAC dedup for clients without Scheme B flags
-  const dayHash = entry.dayHash || '';
-  if (!dayHash) return false;
-  const seen = await db.prepare(
-    'INSERT OR IGNORE INTO app_seen_daily (day, app, channel, os, day_hash) VALUES (?, ?, ?, ?, ?)'
-  ).bind(entry.day, entry.app, channel, entry.os, dayHash).run();
-  const isNew = (seen.meta.changes ?? 0) > 0 ? 1 : 0;
-  await db.batch([
-    db.prepare(
-      `INSERT INTO app_metrics_daily (day, app, channel, os, requests, est_dau, opens)
-       VALUES (?, ?, ?, ?, 1, ?, 1)
-       ON CONFLICT(day, app, channel, os)
-       DO UPDATE SET requests = requests + 1, est_dau = est_dau + excluded.est_dau, opens = opens + 1`
-    ).bind(entry.day, entry.app, channel, entry.os, isNew),
-    db.prepare(
-      `INSERT INTO app_metrics_period (granularity, period, app, channel, os, active, opens, requests)
-       VALUES ('week', ?, ?, ?, ?, 0, 1, 1)
-       ON CONFLICT(granularity, period, app, channel, os)
-       DO UPDATE SET opens = opens + 1, requests = requests + 1`
-    ).bind(weekKey, entry.app, channel, entry.os),
-    db.prepare(
-      `INSERT INTO app_metrics_period (granularity, period, app, channel, os, active, opens, requests)
-       VALUES ('month', ?, ?, ?, ?, 0, 1, 1)
-       ON CONFLICT(granularity, period, app, channel, os)
-       DO UPDATE SET opens = opens + 1, requests = requests + 1`
-    ).bind(monthKey, entry.app, channel, entry.os),
-  ]);
-  return true;
+  try {
+    await db.batch(statements);
+    return true;
+  } catch (error) {
+    const saved = await db.prepare('SELECT fingerprint FROM app_activity_receipts WHERE day = ? AND batch_id = ?')
+      .bind(latestDay, id).first<string>('fingerprint');
+    if (saved === null) throw error;
+    return saved === fingerprint;
+  }
 }
 
 export interface AppActivityDay {

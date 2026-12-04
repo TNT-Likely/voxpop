@@ -111,6 +111,8 @@ export function utcDayStartSec(offsetDays = 0): number {
   return now - (now % 86400) + offsetDays * 86400;
 }
 
+export const APP_ACTIVITY_BACKFILL_DAYS = 7;
+
 /** 校验 YYYY-MM-DD 合法日期字符串 */
 export function isIsoDay(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;

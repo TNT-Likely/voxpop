@@ -1,11 +1,11 @@
 import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppSource, Env } from '../types';
-import { clampInt, creationId, hmacHex, isAppTag, isClosed, isMetricKey, isMetricValue } from '../lib/util';
+import { APP_ACTIVITY_BACKFILL_DAYS, clampInt, creationId, hmacHex, isAppTag, isClosed, isIsoDay, isMetricKey, isMetricValue } from '../lib/util';
 import {
   buildResults, countRecentByCreator, createPoll, getOptionsByQuestionIds, getPoll, getQuestions,
-  hasResponded, insertEvent, listForAppFeed, recordAppPollFetch, respondToPoll,
-  type AppBackfillDay, type AppClientStats,
+  hasResponded, insertEvent, listForAppFeed, recordAppActivity, respondToPoll,
+  type AppActivityCounts,
 } from '../lib/db';
 import { ensureVid, voterHash } from '../lib/identity';
 import { challengeError } from '../lib/turnstile';
@@ -271,56 +271,36 @@ api.post('/api/public/polls', async (c) => {
   }
 });
 
-function detectAppOs(channel: string, ua: string): 'iOS' | 'Android' | 'Other' {
+function detectAppOs(channel: string): string {
   if (channel === 'appstore' || channel === 'ipa') return 'iOS';
   if (channel === 'apk' || channel === 'googleplay') return 'Android';
-  if (/iPhone|iPad|iPod|Darwin|CFNetwork/i.test(ua)) return 'iOS';
-  if (/Android/i.test(ua)) return 'Android';
   return 'Other';
 }
 
-function parseAppClientStats(c: { req: { query: (k: string) => string | undefined } }): AppClientStats | undefined {
-  const ndRaw = c.req.query('nd');
-  const nwRaw = c.req.query('nw');
-  const nmRaw = c.req.query('nm');
-  const opensRaw = c.req.query('opens');
-  const backfillRaw = c.req.query('backfill');
-  if (
-    ndRaw === undefined &&
-    nwRaw === undefined &&
-    nmRaw === undefined &&
-    opensRaw === undefined &&
-    backfillRaw === undefined
-  ) {
-    return undefined;
+function parseAppActivity(id: string | undefined, codes: string | undefined) {
+  if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) || !codes) {
+    return;
   }
-  const flag = (v: string | undefined): 0 | 1 => (v === '1' ? 1 : 0);
-  const opens = clampInt(opensRaw, 0, 100, 0);
-  const backfill: AppBackfillDay[] = [];
-  if (backfillRaw) {
-    for (const part of backfillRaw.split(',').slice(0, 6)) {
-      const m = /^(\d{4}-\d{2}-\d{2}):(\d{1,3}):([01])$/.exec(part.trim());
-      if (!m) continue;
-      backfill.push({
-        day: m[1],
-        opens: Math.min(100, Number(m[2])),
-        newDay: m[3] === '1' ? 1 : 0,
-      });
-    }
+
+  const maxDays = APP_ACTIVITY_BACKFILL_DAYS + 1;
+  if (codes.length > 19 * maxDays) return;
+  const tokens = codes.split(',');
+  if (tokens.length > maxDays) return;
+
+  const days: AppActivityCounts[] = [];
+  let previousDay = '';
+  for (const token of tokens) {
+    const match = /^(\d{4}-\d{2}-\d{2}):([1-9]\d?|100):([01])([01])([01])$/.exec(token);
+    if (!match) return;
+    const [, day, opens, newDay, newWeek, newMonth] = match;
+    if (day <= previousDay || !isIsoDay(day)) return;
+    days.push({ day, opens: Number(opens), newDay: Number(newDay), newWeek: Number(newWeek), newMonth: Number(newMonth) });
+    previousDay = day;
   }
-  return {
-    newDay: flag(ndRaw),
-    newWeek: flag(nwRaw),
-    newMonth: flag(nmRaw),
-    opens,
-    backfill: backfill.length ? backfill : undefined,
-  };
+  return { id, days };
 }
 
-// App 发现接口：按 应用×渠道 拉取进行中的投票（供 App 内提示横幅使用）
-// app / channel 均为部署方自定义标签（BeeCount 预设渠道：appstore / ipa / apk / googleplay）
-// 启用 APP_METRICS_ENABLED 后，方案 B 用本地周期标记（nd/nw/nm/opens/backfill）做匿名聚合；
-// 旧版客户端未带参数时自动回退至按日轮换 HMAC 估算日活，保持向后兼容。
+// 新版 App 随投票发现请求提交匿名活动批次，旧版仍可拉取问卷。
 api.get('/api/app/polls', async (c) => {
   const app = (c.req.query('app') ?? '').trim().toLowerCase();
   const channel = (c.req.query('channel') ?? '').trim().toLowerCase();
@@ -330,24 +310,21 @@ api.get('/api/app/polls', async (c) => {
   const limit = clampInt(c.req.query('limit'), 1, 50, 10);
   const offset = clampInt(c.req.query('offset'), 0, 100000, 0);
   const rows = await listForAppFeed(c.env.DB, app, channel, limit, offset);
+  let activityAck: string | undefined;
   if (c.env.APP_METRICS_ENABLED === 'true' && app && offset === 0) {
-    const day = new Date().toISOString().slice(0, 10);
-    const ua = c.req.header('User-Agent') ?? '';
-    const os = detectAppOs(channel, ua);
-    const clientStats = parseAppClientStats(c);
-    const record = (async () => {
-      if (clientStats) {
-        await recordAppPollFetch(c.env.DB, { day, app, channel, os, clientStats });
-      } else {
-        const ip = c.req.header('CF-Connecting-IP') ?? '0.0.0.0';
-        const dayHash = await hmacHex(c.env.SERVER_SALT || 'voxpop', `app-day|${day}|${app}|${channel}|${ip}|${ua}`);
-        await recordAppPollFetch(c.env.DB, { day, app, channel, os, dayHash });
+    const batch = parseAppActivity(c.req.query('activity_id'), c.req.query('activity_days'));
+    if (batch) {
+      try {
+        const allowed = !c.env.RL || (await c.env.RL.limit({
+          key: 'app-activity:' + (c.req.header('CF-Connecting-IP') ?? 'unknown'),
+        })).success;
+        if (allowed && await recordAppActivity(c.env.DB, { ...batch, app, channel, os: detectAppOs(channel) })) {
+          activityAck = batch.id;
+        }
+      } catch {
+        // 问卷发现继续返回，客户端下次重试同一批次。
+        console.warn('VoxPop: app activity write failed');
       }
-    })().catch(() => {});
-    try {
-      c.executionCtx.waitUntil(record);
-    } catch {
-      await record;
     }
   }
   const locale = localeOf(c, false);
@@ -374,5 +351,5 @@ api.get('/api/app/polls', async (c) => {
   c.header('Access-Control-Allow-Origin', '*');
   c.header('Cache-Control', 'private, no-store');
   c.header('Vary', 'Accept-Language, Cookie');
-  return c.json({ app: app || undefined, channel: channel || undefined, polls });
+  return c.json({ app: app || undefined, channel: channel || undefined, polls, activityAck });
 });

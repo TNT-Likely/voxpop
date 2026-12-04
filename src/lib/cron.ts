@@ -23,27 +23,27 @@ export async function runDailyRollup(env: Env): Promise<{ from: string; aggregat
   const todayStart = dayStartSec(0);
 
   const last = await db.prepare('SELECT MAX(day) AS d FROM event_daily').first<{ d: string | null }>();
-  // 从上次聚合日的下一天开始；没有历史则从保留窗口起点开始
-  const startSec = last?.d ? dayStringToSec(last.d) + DAY : dayStartSec(-EVENT_RETENTION_DAYS);
+  const oldest = last?.d ? null : await db.prepare('SELECT MIN(ts) FROM events').first<number>('MIN(ts)');
+  const startSec = last?.d ? dayStringToSec(last.d) + DAY : Math.floor((oldest ?? todayStart) / DAY) * DAY;
   const fromDate = new Date(startSec * 1000).toISOString().slice(0, 10);
 
+  const prune = db.prepare('DELETE FROM events WHERE ts < ?').bind(todayStart - EVENT_RETENTION_DAYS * DAY);
+  const seenCutoff = new Date(dayStartSec(-2) * 1000).toISOString().slice(0, 10);
+  const pruneSeen = db.prepare('DELETE FROM app_seen_daily WHERE day < ?').bind(seenCutoff);
   if (startSec < todayStart) {
-    const agg = await db.prepare(
+    const aggregate = db.prepare(
       `INSERT OR REPLACE INTO event_daily (day, poll_id, type, country, device, browser, os, pv, uv)
        SELECT date(ts, 'unixepoch') AS day, poll_id, type, country, device, browser, os,
               COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv
        FROM events
        WHERE ts >= ?1 AND ts < ?2
        GROUP BY day, poll_id, type, country, device, browser, os`
-    ).bind(startSec, todayStart).run();
-    const pruned = await db.prepare(
-      'DELETE FROM events WHERE ts < ?1'
-    ).bind(todayStart - EVENT_RETENTION_DAYS * DAY).run();
+    ).bind(startSec, todayStart);
+    // 清理与归档在同一个 D1 事务内，以免丢失超过保留期的未归档记录。
+    const [agg, pruned] = await db.batch([aggregate, prune, pruneSeen]);
     return { from: fromDate, aggregated: agg.meta.changes ?? 0, pruned: pruned.meta.changes ?? 0 };
   }
   // 今天尚未结束，无可聚合的新数据；仍执行一次清理兜底
-  const pruned = await db.prepare(
-    'DELETE FROM events WHERE ts < ?1'
-  ).bind(todayStart - EVENT_RETENTION_DAYS * DAY).run();
+  const [pruned] = await db.batch([prune, pruneSeen]);
   return { from: fromDate, aggregated: 0, pruned: pruned.meta.changes ?? 0 };
 }

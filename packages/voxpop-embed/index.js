@@ -22,6 +22,18 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
   var ORIGIN = '';
+  var frames = new WeakMap();
+  var listening = false;
+
+  function resize(event) {
+    if (!event.data || event.data.type !== 'voxpop:height') return;
+    var entry = frames.get(event.source);
+    if (!entry || event.origin !== entry.origin) return;
+    var height = Number(event.data.height);
+    if (Number.isFinite(height) && height > 0) {
+      entry.frame.style.height = Math.max(160, Math.ceil(height)) + 'px';
+    }
+  }
 
   function mount(el, opts) {
     opts = opts || {};
@@ -30,26 +42,37 @@
     var host = opts.host || ORIGIN || (typeof location !== 'undefined' ? location.origin : '');
     if (!host) return null;
     var f = document.createElement('iframe');
-    f.src = host.replace(/\/$/, '') + '/embed/' + encodeURIComponent(id);
-    f.setAttribute('title', 'voxpop poll');
+    var url = new URL(host.replace(/\/$/, '') + '/embed/' + encodeURIComponent(id), location.href);
+    var lang = (opts.lang || el.getAttribute('data-lang') || document.documentElement.lang || '')
+      .toLowerCase()
+      .split('-')[0];
+    var theme = opts.theme || el.getAttribute('data-theme');
+    var accent = (opts.accent || el.getAttribute('data-accent') || '').replace(/^#/, '');
+    if (lang === 'zh' || lang === 'en') url.searchParams.set('lang', lang);
+    if (theme === 'light' || theme === 'dark' || theme === 'auto') url.searchParams.set('theme', theme);
+    if (/^[a-f0-9]{6}$/i.test(accent)) url.searchParams.set('accent', accent);
+    f.src = url.href;
+    f.setAttribute('title', lang === 'en' ? 'VoxPop poll' : '众声问卷');
     f.setAttribute('loading', 'lazy');
     f.style.width = '100%';
     f.style.border = '0';
     f.style.minHeight = '160px';
     f.style.display = 'block';
     el.appendChild(f);
-    window.addEventListener('message', function (e) {
-      if (e.data && e.data.type === 'voxpop:height' && e.source === f.contentWindow) {
-        f.style.height = Math.max(160, Number(e.data.height) || 160) + 'px';
-      }
-    });
+    frames.set(f.contentWindow, { frame: f, origin: url.origin });
+    if (!listening) {
+      window.addEventListener('message', resize);
+      listening = true;
+    }
     return f;
   }
 
   function init() {
     if (typeof document === 'undefined') return;
     var nodes = document.querySelectorAll('.voxpop-poll[data-poll], [data-voxpop]');
-    Array.prototype.forEach.call(nodes, function (el) { mount(el); });
+    Array.prototype.forEach.call(nodes, function (el) {
+      mount(el);
+    });
   }
 
   // 经 <script src=".../embed.js"> 引入时：记录来源域名并自动挂载
@@ -58,7 +81,9 @@
       ORIGIN = new URL(document.currentScript.src).origin;
       if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
       else init();
-    } catch (e) { /* ignore */ }
+    } catch (e) {
+      /* ignore */
+    }
   }
 
   return { mount: mount, init: init };

@@ -1,0 +1,687 @@
+import { randomUUID } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { Miniflare } from 'miniflare';
+import { unstable_splitSqlQuery } from 'wrangler';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { getAppSourceCounts, getCrossAnalysis, getDailySeries, getPoll, getPollPageviews, type ResultsPayload } from '../src/lib/db';
+import { api } from '../src/routes/api';
+
+const origin = 'https://voxpop.test';
+const password = 'local-regression-admin';
+const questions = [
+  { type: 'single', title: '入口', titleEn: 'Entry', optionsText: '首页\n应用', optionsTextEn: 'Home\nApp' },
+  { type: 'multi', title: '偏好', titleEn: 'Preferences', required: false, maxChoices: 2, options: [
+    { label: '甲', labelEn: 'Alpha' }, { label: '乙' }, { label: '丙', labelEn: 'Gamma' },
+  ] },
+  { type: 'cascade', title: '地区', titleEn: 'Region', required: false, options: [
+    { label: '亚洲', labelEn: 'Asia' }, { label: '东亚', labelEn: 'East Asia', depth: 1 },
+    { label: '上海', labelEn: 'Shanghai', depth: 2 }, { label: '欧洲', labelEn: 'Europe' },
+  ] },
+  { type: 'text', title: '备注', titleEn: 'Note', required: false },
+];
+
+let worker: Miniflare;
+let workerCode: string;
+let db: Awaited<ReturnType<Miniflare['getD1Database']>>;
+let adminCookie: string;
+const visitor = () => 'vp_vid=' + randomUUID();
+const fetchPage = (path: string, init: RequestInit = {}) => worker.dispatchFetch(origin + path, { redirect: 'manual', ...init });
+const post = (path: string, body: unknown, cookie = '', extraHeaders: Record<string, string> = {}) =>
+  fetchPage(path, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin, cookie, ...extraHeaders },
+    body: JSON.stringify(body),
+  });
+const asAdmin = () => ({ headers: { cookie: adminCookie } });
+const pollBody = (overrides: Record<string, unknown> = {}) => ({
+  title: '产品调研', titleEn: 'Product survey', questions, ...overrides,
+});
+
+interface PollPage {
+  locale: string;
+  view: string;
+  receipt: string | null;
+  results: ResultsPayload | null;
+  questions: { id: string; options: { id: string; label: string }[] }[];
+}
+async function pollPage(path: string, headers: Record<string, string> = {}): Promise<PollPage> {
+  const res = await fetchPage(path, { headers });
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  const data = html.match(/<script\b[^>]*\bid="vp-data"[^>]*>([^<]*)<\/script>/);
+  expect(data, 'poll page embeds its client state').not.toBeNull();
+  return JSON.parse(data![1]);
+}
+
+async function createAdminPoll(overrides: Record<string, unknown> = {}) {
+  const response = await post('/api/admin/polls', pollBody(overrides), adminCookie);
+  expect(response.status).toBe(200);
+  return (await response.json() as { id: string }).id;
+}
+
+async function migrate(database: typeof db) {
+  const dir = new URL('../migrations/', import.meta.url);
+  const migrations = (await readdir(dir)).filter(name => name.endsWith('.sql')).sort();
+  for (const file of migrations) {
+    const sql = await readFile(new URL(file, dir), 'utf8');
+    await database.batch(unstable_splitSqlQuery(sql).map(statement => database.prepare(statement)));
+  }
+}
+
+beforeAll(async () => {
+  const entry = fileURLToPath(new URL('../src/index.ts', import.meta.url));
+  const bundle = await build({ entryPoints: [entry], bundle: true, write: false, format: 'esm', target: 'es2022',
+    external: ['cloudflare:workers'] });
+  workerCode = bundle.outputFiles[0].text;
+  worker = new Miniflare({
+    modules: true, script: workerCode, compatibilityDate: '2025-10-01',
+    cf: false, cache: true, d1Databases: ['DB'], bindings: { ADMIN_KEY: password, SERVER_SALT: 'local-regression-salt', APP_METRICS_ENABLED: 'true' },
+    outboundService: () => new Response('External fetch disabled in local tests', { status: 502 }),
+  });
+  db = await worker.getD1Database('DB');
+  await migrate(db);
+  const login = await fetchPage('/admin/login', {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin },
+    body: new URLSearchParams({ password }).toString(),
+  });
+  expect([302, 303]).toContain(login.status);
+  adminCookie = login.headers.getSetCookie().find(value => value.startsWith('vp_admin='))!.split(';')[0];
+}, 30_000);
+
+afterAll(async () => { await worker?.dispose(); });
+
+it('records one response and one event under contention, and counts respondents for each question', async () => {
+  const id = await createAdminPoll({ resultPolicy: 'after_vote', extraKeys: 'source,campaign' });
+  const cookie = visitor();
+  const endpoint = '/api/polls/' + id;
+  const form = await pollPage('/p/' + id + '?lang=en', { cookie });
+  expect(form.results).toBeNull();
+  expect((await fetchPage(endpoint + '/results')).status).toBe(403);
+  const [single, multi, cascade, note] = form.questions;
+  const oneChoice = { questionId: single.id, optionIds: [single.options[0].id] };
+  const privateNote = 'Admin only, "quoted"';
+  const answers = [
+    oneChoice, { questionId: multi.id, optionIds: multi.options.slice(0, 2).map(o => o.id) },
+    { questionId: cascade.id, optionIds: [cascade.options[2].id] }, { questionId: note.id, text: privateNote },
+  ];
+  const data = { answers, lang: 'en', dims: { device: 'mobile', os: 'iOS', browser: 'Safari' }, sessionId: randomUUID() };
+  const submissions = await Promise.all(Array.from({ length: 5 }, () => post(endpoint + '/respond', data, cookie)));
+  expect(submissions.map(res => res.status).sort()).toEqual([200, 409, 409, 409, 409]);
+  const success = await submissions.find(res => res.status === 200)!.json() as { receipt: string; results: ResultsPayload };
+  expect(success.receipt).toMatch(/^[a-f0-9-]{36}$/);
+  expect(success.results.questions[3]).toMatchObject({ answerCount: 1 });
+  expect(success.results.questions[3]).not.toHaveProperty('texts');
+  for (const duplicate of submissions.filter(res => res.status === 409)) {
+    expect(await duplicate.json()).toMatchObject({ error: 'already_responded', receipt: success.receipt });
+  }
+  await post('/api/t', { type: 'respond', poll_id: id }, cookie);
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM events WHERE poll_id=? AND type='respond'").bind(id).first('n')).toBe(1);
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM answers WHERE response_id=?').bind(success.receipt).first('n')).toBe(5);
+  const returned = await pollPage('/p/' + id + '/results?lang=zh', { cookie });
+  expect(returned).toMatchObject({ receipt: success.receipt, results: { total: 1 }, locale: 'zh' });
+  expect((await fetchPage(endpoint + '/results?lang=en')).status).toBe(403);
+
+  expect((await post(endpoint + '/respond', {
+    answers: [oneChoice, { questionId: multi.id, optionIds: [multi.options[0].id] },
+      { questionId: cascade.id, optionIds: [cascade.options[3].id] }],
+    lang: 'zh', dims: { device: 'desktop' },
+  }, visitor())).status).toBe(200);
+  expect((await post(endpoint + '/respond', { answers: [oneChoice], lang: 'en', dims: { device: 'mobile' } }, visitor())).status).toBe(200);
+  const resultResponse = await fetchPage(endpoint + '/results?lang=en', { headers: { cookie } });
+  expect(resultResponse.headers.get('cache-control')).toContain('no-store');
+  const results = await resultResponse.json() as ResultsPayload;
+  expect(results).toMatchObject({ total: 3, breakdown: { device: { mobile: 2, desktop: 1 }, lang: { zh: 1, en: 2 } } });
+  expect(results.questions[1]).toMatchObject({ title: 'Preferences', answerCount: 2, options: [
+    { label: 'Alpha', count: 2, percent: 100 }, { label: '乙', count: 1, percent: 50 }, { label: 'Gamma', count: 0, percent: 0 },
+  ] });
+  expect(results.questions[2]).toMatchObject({ answerCount: 2, options: [
+    { label: 'Asia', count: 1, percent: 50, children: [{ label: 'East Asia', count: 1, children: [{ label: 'Shanghai', count: 1 }] }] },
+    { label: 'Europe', count: 1, percent: 50 },
+  ] });
+  expect(results.questions[3]).toMatchObject({ answerCount: 1 });
+  expect(results.questions[3]).not.toHaveProperty('texts');
+  const posterPath = '/p/' + id + '/share?poster=results&lang=en';
+  const poster = await (await fetchPage(posterPath, { headers: { cookie } })).text();
+  const config = JSON.parse(poster.match(/id="share-data"[^>]*>([^<]*)<\/script>/)![1]);
+  expect(config.report.questions[1]).toMatchObject({ answerCount: 2, options: [
+    { percent: 100 }, { percent: 50 }, { percent: 0 },
+  ] });
+  expect(poster).not.toContain(privateNote);
+  const invitation = await (await fetchPage(posterPath)).text();
+  expect(invitation).toContain('"report":null');
+  expect(invitation).not.toContain('id="poster-question"');
+
+  const telemetry = await post('/api/t', {
+    type: 'pageview', poll_id: id, path: '/p/' + id, referrer: origin + '/ref?tracking=private',
+    extra: { source: 'release', campaign: 'invalid value', other: 'discarded' }, session_id: randomUUID(),
+  }, cookie);
+  expect(telemetry.status).toBe(204);
+  expect(await db.prepare("SELECT referrer,extra FROM events WHERE poll_id=? AND type='pageview'").bind(id).first())
+    .toEqual({ referrer: 'voxpop.test', extra: '{"source":"release"}' });
+  const analysis = await getCrossAnalysis(db, (await getPoll(db, id))!, 'en');
+  expect(analysis.extraDist).toEqual({ source: { release: 1 } });
+  expect(analysis.cross.find(q => q.id === multi.id)?.rows[0]).toMatchObject({ label: 'Alpha', counts: { mobile: 1, desktop: 1 } });
+  expect(analysis.crossLang.find(q => q.id === multi.id)?.rows[0]).toMatchObject({ counts: { en: 1, zh: 1 } });
+  const exportPath = '/admin/polls/' + id + '/export';
+  expect((await fetchPage(exportPath)).status).toBe(401);
+  expect((await fetchPage(exportPath + '?format=csv')).status).toBe(401);
+  const exported = await (await fetchPage(exportPath, asAdmin())).json() as { answers: unknown[]; responses: unknown[] };
+  expect(exported.responses).toHaveLength(3);
+  expect(exported.answers).toContainEqual(expect.objectContaining({ text_value: privateNote }));
+  const csv = await fetchPage(exportPath + '?format=csv', asAdmin());
+  expect(csv.headers.get('content-type')).toContain('text/csv');
+  expect(await csv.text()).toContain('"Admin only, ""quoted"""');
+  const adminReport = await fetchPage('/admin/p/' + id + '?tab=results&lang=en', asAdmin());
+  expect(adminReport.status).toBe(200);
+  expect(await adminReport.text()).toContain('Admin only, &quot;quoted&quot;');
+  const audience = await fetchPage('/admin/p/' + id + '?tab=audience&lang=en', asAdmin());
+  expect(audience.status).toBe(200);
+  expect(await audience.text()).toContain('release');
+});
+
+it('keeps language variants distinct in shared results and honors participant language switches', async () => {
+  const id = await createAdminPoll({ resultPolicy: 'always' });
+  const resultPath = '/api/polls/' + id + '/results';
+  const resultTitle = async (path: string, headers: Record<string, string> = {}) => {
+    const res = await fetchPage(path, { headers });
+    expect(res.status).toBe(200);
+    const payload = await res.json() as ResultsPayload;
+    return { headers: res.headers, title: payload.questions[0].title };
+  };
+  const en = await resultTitle(resultPath + '?lang=en', { cookie: 'vp_lang=zh' });
+  expect(en.title).toBe('Entry');
+  expect(en.headers.get('cache-control')).toContain('public');
+  await expect.poll(async () => (await resultTitle(resultPath + '?lang=en')).headers.get('x-cache')).toBe('HIT');
+  expect((await resultTitle(resultPath + '?lang=zh')).title).toBe('入口');
+  const cookie = await resultTitle(resultPath, { cookie: 'vp_lang=en', 'accept-language': 'zh-CN' });
+  expect(cookie.title).toBe('Entry');
+  expect(cookie.headers.get('cache-control')).toContain('no-store');
+  expect(cookie.headers.get('vary')).toMatch(/cookie/i);
+  const preferred = await resultTitle(resultPath, { 'accept-language': 'zh-CN, zh;q=0.9, en;q=0.5' });
+  expect(preferred.title).toBe('入口');
+  expect((await resultTitle(resultPath, { 'accept-language': 'en-US,zh-CN;q=0.5' })).title).toBe('Entry');
+  const switched = await fetchPage('/p/' + id + '?lang=en', { headers: { cookie: 'vp_lang=zh' } });
+  expect(switched.headers.getSetCookie().some(c => c.startsWith('vp_lang=en;'))).toBe(true);
+  expect((await pollPage('/embed/' + id, { cookie: 'vp_lang=en' })).locale).toBe('en');
+  expect((await pollPage('/p/' + id + '/results?lang=zh', { cookie: 'vp_lang=en' })).locale).toBe('zh');
+});
+
+it('enforces after-close visibility before closing and again after reopening a cached poll', async () => {
+  const id = await createAdminPoll({ resultPolicy: 'after_close' });
+  const resultPath = '/api/polls/' + id + '/results?lang=en';
+  const cookie = visitor();
+  const form = await pollPage('/p/' + id, { cookie });
+  const payload = { answers: [{ questionId: form.questions[0].id, optionIds: [form.questions[0].options[0].id] }] };
+  const submit = await post('/api/polls/' + id + '/respond', payload, cookie);
+  expect(await submit.json()).toMatchObject({ ok: true, results: null });
+  expect((await fetchPage(resultPath, { headers: { cookie } })).status).toBe(403);
+  const close = await fetchPage('/admin/polls/' + id + '/close', { method: 'POST', ...asAdmin() });
+  expect([302, 303]).toContain(close.status);
+  const closed = await fetchPage(resultPath);
+  expect(await closed.json()).toMatchObject({ total: 1 });
+  expect((await post('/api/polls/' + id + '/respond', payload, visitor())).status).toBe(403);
+  const reopen = await fetchPage('/admin/polls/' + id + '/open', {
+    method: 'POST', headers: { cookie: adminCookie, 'content-type': 'application/x-www-form-urlencoded' }, body: '',
+  });
+  expect([302, 303]).toContain(reopen.status);
+  expect((await fetchPage(resultPath)).status).toBe(403);
+  await db.prepare("UPDATE polls SET close_at=unixepoch()-1 WHERE id=?").bind(id).run();
+  expect((await fetchPage(resultPath)).status).toBe(200);
+});
+
+it('keeps public polls link-only, retries a draft once, and caps simultaneous public creations', async () => {
+  const path = '/api/public/polls';
+  const shared = pollBody({ apps: 'beecount', channels: 'ipa', visibility: 'listed', extraKeys: 'source', requestId: randomUUID() });
+  const [one, retry] = await Promise.all([post(path, shared), post(path, shared)]);
+  expect(one.status).toBe(200);
+  expect(retry.status).toBe(200);
+  const published = await one.json() as { id: string };
+  expect(await retry.json()).toMatchObject({ id: published.id });
+  expect(await db.prepare('SELECT apps,channels,visibility,extra_keys,dedup_mode FROM polls WHERE id=?').bind(published.id).first())
+    .toEqual({ apps: '', channels: '', visibility: 'unlisted', extra_keys: '', dedup_mode: 'device' });
+  const burst = await Promise.all(Array.from({ length: 6 }, () => post(path, { ...shared, requestId: randomUUID() })));
+  expect(burst.filter(r => r.status === 200)).toHaveLength(4);
+  const blocked = burst.filter(r => r.status === 429);
+  expect(blocked).toHaveLength(2);
+  for (const res of blocked) expect(await res.json()).toEqual({ error: 'daily_limit' });
+  expect(await (await post(path, shared)).json()).toMatchObject({ id: published.id });
+
+  const targeted = await createAdminPoll({ apps: 'beecount', channels: 'ipa', visibility: 'unlisted' });
+  const feed = async (app: string, channel: string) => {
+    const res = await fetchPage('/api/app/polls?lang=en&app=' + app + '&channel=' + channel);
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    return (await res.json() as { polls: { id: string; url: string; title: string }[] }).polls;
+  };
+  const included = await feed('beecount', 'ipa');
+  expect(included.map(p => p.id)).not.toContain(published.id);
+  const entry = included.find(p => p.id === targeted);
+  expect(entry?.title).toBe('Product survey');
+  expect(new URL(entry!.url).searchParams.get('lang')).toBe('en');
+  expect((await feed('beecount', 'apk')).map(p => p.id)).not.toContain(targeted);
+  expect((await feed('panwatch', 'ipa')).map(p => p.id)).not.toContain(targeted);
+  const dashboard = await fetchPage('/admin?lang=en&app=beecount&channel=ipa', asAdmin());
+  expect(dashboard.status).toBe(200);
+  expect(await dashboard.text()).toContain('/admin/p/' + targeted);
+  const preview = await fetchPage('/admin/p/' + targeted + '?tab=distribution&lang=en&app=beecount&channel=ipa', asAdmin());
+  expect(await preview.text()).toContain('data-match="true"');
+  for (const legacy of ['/p/' + published.id, '/embed/' + published.id]) {
+    const page = await pollPage(legacy);
+    expect(page.questions).toHaveLength(questions.length);
+  }
+});
+
+it('grants a new public creator access to one poll and replaces previously shared management access', async () => {
+  const creator = await fetchPage('/new?lang=en');
+  const browser = creator.headers.getSetCookie().find(c => c.startsWith('__Host-vp_creator='))!;
+  expect(browser).toContain('HttpOnly');
+  expect(browser).toContain('SameSite=Lax');
+  const browserCookie = browser.split(';')[0];
+  const draft = pollBody({ ownerManagement: true, title: '新自助问卷', titleEn: 'New self-service poll', requestId: randomUUID() });
+  const address = { 'CF-Connecting-IP': '192.0.2.14' };
+  const published = await post('/api/public/polls', draft, browserCookie, address);
+  expect(published.status).toBe(200);
+  const { id } = await published.json() as { id: string };
+  expect(await (await post('/api/public/polls', draft, browserCookie, address)).json()).toEqual({ ok: true, id });
+  const pollPath = '/p/' + id, manage = '/manage/' + id;
+  const original = { headers: { cookie: browserCookie } };
+  expect(await (await fetchPage(pollPath + '/published', original)).text()).toContain(manage);
+  expect(await (await fetchPage('/my-polls?lang=en', original)).text()).toContain('New self-service poll');
+  expect(await (await fetchPage('/my-polls?lang=en')).text()).not.toContain('New self-service poll');
+
+  const ballot = await fetchPage(pollPath + '?lang=en');
+  expect(await ballot.text()).toContain('Written answers are visible to the poll creator');
+  const [choice, , , note] = (await pollPage(pollPath)).questions;
+  const answers = [
+    { questionId: choice.id, optionIds: [choice.options[0].id] },
+    { questionId: note.id, text: 'A private suggestion for the creator' },
+  ];
+  expect((await post('/api/polls/' + id + '/respond', { answers }, visitor())).status).toBe(200);
+  expect((await fetchPage('/api/polls/' + id + '/results', original)).status).toBe(403);
+  const report = await fetchPage(manage + '?lang=en', original);
+  expect(report.headers.get('cache-control')).toBe('private, no-store');
+  expect(report.headers.get('referrer-policy')).toBe('same-origin');
+  const html = await report.text();
+  expect(html).toContain('data-no-analytics');
+  expect(html).toContain(answers[1].text);
+  const firstToken = html.match(/id="management-link"[^>]*#[a-f0-9]{64}(?=")/)![0].split('#')[1];
+  expect(await (await fetchPage(manage)).text()).not.toContain(answers[1].text);
+  expect((await fetchPage(manage + '/export')).status).toBe(403);
+  const unlocked = await post(manage + '/unlock', { token: firstToken });
+  expect(unlocked.status).toBe(200);
+  const delegate = unlocked.headers.getSetCookie().find(c => c.startsWith('__Secure-vp_manager='))!;
+  expect(delegate).toContain('Path=' + manage);
+  const delegation = { headers: { cookie: delegate.split(';')[0] } };
+  const csv = await (await fetchPage(manage + '/export', delegation)).text();
+  expect(csv).toContain(answers[1].text);
+  expect(csv.split('\r\n')[0]).toBe('response_id,submitted_at,lang,question,answer,question_id,option_id,option_path');
+  const json = await (await fetchPage('/admin/polls/' + id + '/export', asAdmin())).text();
+  expect(json).not.toContain('owner_browser_hash');
+  expect(json).not.toContain('owner_link_nonce');
+
+  const legacy = await post('/api/public/polls', pollBody({ title: 'Legacy client' }), browserCookie, address);
+  const legacyPath = '/manage/' + (await legacy.json() as { id: string }).id;
+  expect((await fetchPage(legacyPath + '/export', original)).status).toBe(403);
+  expect((await fetchPage(legacyPath + '/export', delegation)).status).toBe(403);
+  expect((await post(manage + '/close', {})).status).toBe(403);
+  expect((await post(manage + '/rotate', {}, browserCookie)).status).toBe(303);
+  expect((await post(manage + '/unlock', { token: firstToken })).status).toBe(403);
+  expect((await fetchPage(manage + '/export', delegation)).status).toBe(403);
+  expect((await fetchPage(manage + '/export', original)).status).toBe(200);
+  const next = await (await fetchPage(manage, original)).text();
+  const newToken = next.match(/id="management-link"[^>]*#[a-f0-9]{64}(?=")/)![0].split('#')[1];
+  expect(newToken).not.toBe(firstToken);
+  const second = await post(manage + '/unlock', { token: newToken });
+  expect(second.status).toBe(200);
+  expect((await post(manage + '/close', {}, second.headers.getSetCookie()[0].split(';')[0])).status).toBe(303);
+  expect((await post('/api/polls/' + id + '/respond', { answers }, visitor())).status).toBe(403);
+  const publicResults = await (await fetchPage('/api/polls/' + id + '/results')).text();
+  expect(publicResults).not.toContain(answers[1].text);
+  expect(publicResults).toContain('"total":1');
+});
+
+it('counts successful responses by registered app entry and exports distinct bilingual cascade paths', async () => {
+  const id = await createAdminPoll({ apps: 'beecount', channels: 'appstore,googleplay', visibility: 'unlisted', extraKeys: 'app,channel', questions: [
+    { type: 'cascade', required: true, title: '改进哪一块？', titleEn: 'Area', options: [
+      { label: '账本', labelEn: 'Ledgers' }, { label: '其他', labelEn: 'Other', depth: 1 },
+      { label: '报表', labelEn: 'Reports' }, { label: '其他', labelEn: 'Other', depth: 1 },
+    ] },
+  ] });
+  const [cascade] = (await pollPage('/p/' + id)).questions;
+  const source = { src: 'app', app: 'beecount', channel: 'appstore' };
+  const other = { ...source, channel: 'googleplay' };
+  for (const entry of [source, other]) {
+    expect((await post('/api/t', { type: 'pageview', poll_id: id, path: '/p/' + id, source: entry })).status).toBe(204);
+  }
+  const submit = '/api/polls/' + id + '/respond';
+  const first = { answers: [{ questionId: cascade.id, optionIds: [cascade.options[1].id] }], source };
+  const participant = visitor();
+  expect((await post(submit, first, participant)).status).toBe(200);
+  expect((await post(submit, { ...first, source: other }, participant)).status).toBe(409);
+  expect((await post(submit, {
+    answers: [{ questionId: cascade.id, optionIds: [cascade.options[3].id] }],
+    source: { src: 'app', app: 'unregistered', channel: 'unregistered' },
+  }, visitor())).status).toBe(200);
+  expect(await getAppSourceCounts(db, id)).toEqual([
+    { app: 'beecount', channel: 'appstore', responses: 1, pageviews: 1 },
+    { app: 'beecount', channel: 'googleplay', responses: 0, pageviews: 1 },
+    { app: '', channel: '', responses: 1, pageviews: 0 },
+  ]);
+  expect((await db.prepare("SELECT source_app, source_channel FROM events WHERE poll_id=? AND type='respond' ORDER BY id")
+    .bind(id).all()).results).toEqual([
+      { source_app: 'beecount', source_channel: 'appstore' },
+      { source_app: '', source_channel: '' },
+    ]);
+  const exportPath = '/admin/polls/' + id + '/export?format=csv&lang=';
+  const [zh, en] = await Promise.all(['zh', 'en'].map(async (lang) => (await fetchPage(exportPath + lang, asAdmin())).text()));
+  expect(zh).toContain(`其他,${cascade.id},${cascade.options[1].id},账本 → 其他,beecount,appstore`);
+  expect(zh).toContain(`其他,${cascade.id},${cascade.options[3].id},报表 → 其他,,`);
+  expect(en).toContain(`Other,${cascade.id},${cascade.options[1].id},Ledgers → Other,beecount,appstore`);
+  expect(en).toContain(`Other,${cascade.id},${cascade.options[3].id},Reports → Other,,`);
+  const audience = await (await fetchPage('/admin/p/' + id + '?tab=audience&lang=en', asAdmin())).text();
+  expect(audience).toContain('Google Play</td><td>1</td><td>0</td>');
+  expect(audience).toContain('Unknown source</th><td>—</td><td>1</td>');
+  // Attribution lives on the responses even after the sampled events expire.
+  await db.prepare('DELETE FROM events WHERE poll_id=?').bind(id).run();
+  expect(await getAppSourceCounts(db, id)).toEqual([
+    { app: 'beecount', channel: 'appstore', responses: 1, pageviews: 0 },
+    { app: '', channel: '', responses: 1, pageviews: 0 },
+  ]);
+});
+
+it('shows all registered deployment channels and distinguishes targeting, expiry and closure', async () => {
+  const id = await createAdminPoll({ apps: 'beecount', channels: 'appstore', visibility: 'unlisted' });
+  const distribution = (app: string) => fetchPage('/admin/p/' + id + '?tab=distribution&lang=en&app=' + app, asAdmin());
+  const html = await (await distribution('beecount')).text();
+  for (const channel of ['appstore', 'googleplay', 'apk', 'ipa'])
+    expect(html).toContain(`data-channel="${channel}" data-match="${channel === 'appstore'}"`);
+  expect(html).toContain('This channel is outside the targeting');
+  expect(await (await distribution('panwatch')).text()).toContain('This app is outside the targeting');
+  await db.prepare('UPDATE polls SET close_at=1 WHERE id=?').bind(id).run();
+  const expired = await (await distribution('beecount')).text();
+  expect(expired).toContain('data-channel="appstore" data-match="false"');
+  expect(expired).toContain('The deadline has passed');
+  expect((await post('/admin/polls/' + id + '/close', {}, adminCookie)).status).toBe(303);
+  expect(await (await distribution('beecount')).text()).toContain('The poll was closed manually');
+  const feed = await (await fetchPage('/api/app/polls?app=beecount&channel=appstore&lang=en')).json() as { polls: { id: string }[] };
+  expect(feed.polls.some(p => p.id === id)).toBe(false);
+});
+
+it('combines archived history, unprocessed days and live pageviews without counting overlapping rows twice', async () => {
+  const id = await createAdminPoll();
+  const day = 86400;
+  const today = Math.floor(Date.now() / 1000 / day) * day;
+  const date = (offset: number) => new Date((today + offset * day) * 1000).toISOString().slice(0, 10);
+  const archive = (offset: number, pv: number, country = '') => db.prepare(
+    "INSERT INTO event_daily(day,poll_id,type,country,pv) VALUES (?,?,'pageview',?,?)"
+  ).bind(date(offset), id, country, pv);
+  const raw = (offset: number) => db.prepare("INSERT INTO events(type,poll_id,ts) VALUES ('pageview',?,?)").bind(id, today + offset * day + 1);
+  await db.batch([
+    archive(-200, 12), archive(-2, 4, 'CN'), archive(-2, 3, 'US'), archive(0, 99),
+    raw(-200), raw(-2), raw(-1), raw(-1), raw(0), raw(0), raw(0),
+  ]);
+  const checkCounts = async () => {
+    expect(await getPollPageviews(db, id)).toBe(24);
+    expect((await getDailySeries(db, id, 4)).map(point => point.pageviews)).toEqual([0, 7, 2, 3]);
+  };
+  await checkCounts();
+  await db.prepare('DELETE FROM event_daily WHERE poll_id=? AND day=?').bind(id, date(0)).run();
+  for (let n = 0; n < 2; n++) {
+    const rollup = await fetchPage('/admin/cron/run', { method: 'POST', ...asAdmin() });
+    expect(await rollup.json()).toMatchObject({ ok: true });
+    await checkCounts();
+  }
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM events WHERE poll_id=? AND ts<?").bind(id, today - 180 * day).first('n')).toBe(0);
+});
+it('requires configured verification for publishing and responding, and keeps failed attempts out of D1', async () => {
+  const verified = new Miniflare({
+    modules: true, script: workerCode, compatibilityDate: '2025-10-01', cf: false, d1Databases: ['DB'],
+    bindings: { SERVER_SALT: 'test-only', TURNSTILE_SITE_KEY: 'local-site', TURNSTILE_SECRET_KEY: 'local-secret' },
+    outboundService: async req => {
+      expect(req.url).toEqual('https://challenges.cloudflare.com/turnstile/v0/siteverify');
+      const body = await req.formData();
+      return Response.json({ success: body.get('secret') === 'local-secret' && body.get('response') === 'pass' });
+    },
+  });
+  const cookie = visitor();
+  const submit = (path: string, body: unknown) => verified.dispatchFetch(origin + path, {
+    method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body),
+  });
+  try {
+    const database = await verified.getD1Database('DB');
+    await migrate(database);
+    const html = await (await verified.dispatchFetch(origin + '/new?lang=en')).text();
+    expect(html).toContain('api.js?render=explicit');
+    const draft = { title: '验证', questions: [{ type: 'text', title: '留言' }] };
+    for (const token of ['', 'expired']) {
+      const res = await submit('/api/public/polls', { ...draft, turnstileToken: token });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'captcha_failed' });
+    }
+    const created = await submit('/api/public/polls', { ...draft, turnstileToken: 'pass' });
+    expect(created.status).toBe(200);
+    const { id } = await created.json() as { id: string };
+    const questionId = await database.prepare('SELECT id FROM questions WHERE poll_id=?').bind(id).first('id');
+    const answers = [{ questionId, text: 'test' }];
+    const path = '/api/polls/' + id + '/respond';
+    expect((await submit(path, { answers, turnstileToken: 'expired' })).status).toBe(400);
+    expect(await database.prepare('SELECT COUNT(*) FROM responses').first('COUNT(*)')).toBe(0);
+    expect((await submit(path, { answers, turnstileToken: 'pass' })).status).toBe(200);
+    expect(await database.prepare("SELECT COUNT(*) FROM events WHERE type='respond'").first('COUNT(*)')).toBe(1);
+  } finally {
+    await verified.dispose();
+  }
+});
+it('runs both independent rollups from one scheduled event through the demo maintenance binding', async () => {
+  const shared = { modules: true as const, compatibilityDate: '2025-10-01' };
+  const pair = new Miniflare({
+    cf: false,
+    workers: [
+      {
+        ...shared, name: 'primary', d1Databases: { DB: 'primary-db' },
+        serviceBindings: { DEMO_MAINTENANCE: { name: 'demo', entrypoint: 'DailyMaintenance' } },
+        modules: [
+          {
+            type: 'ESModule', path: 'trigger.mjs', contents: [
+              "import app from './app.mjs';",
+              'export default { async fetch(req, env) {',
+              '  const pending = [];',
+              '  app.scheduled({}, env, { waitUntil: (task) => pending.push(task) });',
+              '  await Promise.all(pending); return new Response("completed");',
+              '}};',
+            ].join('\n'),
+          },
+          { type: 'ESModule', path: 'app.mjs', contents: workerCode },
+        ],
+      },
+      { ...shared, name: 'demo', script: workerCode, d1Databases: { DB: 'demo-db' } },
+    ],
+  });
+  try {
+    const primary = await pair.getD1Database('DB', 'primary'), demo = await pair.getD1Database('DB', 'demo');
+    for (const [database, name] of [[primary, 'primary'], [demo, 'demo']] as const) {
+      await migrate(database);
+      await database.prepare("INSERT INTO events(type,poll_id,ts) VALUES('pageview',?,unixepoch()-86400)").bind(name).run();
+    }
+    for (let i = 0; i < 2; i++) {
+      expect(await (await pair.dispatchFetch(origin)).text()).toBe('completed');
+    }
+    for (const [database, name] of [[primary, 'primary'], [demo, 'demo']] as const) {
+      expect((await database.prepare('SELECT poll_id,pv FROM event_daily').all()).results).toEqual([{ poll_id: name, pv: 1 }]);
+    }
+    expect((await (await pair.getWorker('demo')).fetch(origin + '/rollup')).status).toBe(404);
+  } finally {
+    await pair.dispose();
+  }
+});
+
+it('orders targeted polls first, renders chrome=app cleanly, and aggregates passive app activity without raw IPs', async () => {
+  await db.batch([
+    db.prepare('DELETE FROM app_seen_daily'),
+    db.prepare('DELETE FROM app_metrics_daily'),
+  ]);
+  const targetedId = await createAdminPoll({
+    title: 'iOS 收费调研', titleEn: 'iOS Pricing', apps: 'beecount', channels: 'appstore', visibility: 'unlisted',
+  });
+  const universalId = await createAdminPoll({
+    title: '通用体验打分', titleEn: 'Universal Rating', apps: 'beecount', channels: '', visibility: 'listed',
+  });
+
+  // Same iOS device calls twice on same day -> 2 requests, 1 est_dau
+  for (let i = 0; i < 2; i++) {
+    const res = await fetchPage('/api/app/polls?app=beecount&channel=appstore&lang=zh', {
+      headers: { 'CF-Connecting-IP': '198.51.100.11', 'User-Agent': 'BeeCount/4.1 iOS' },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('private, no-store');
+    const body = await res.json() as { polls: { id: string; embedUrl: string; targeted: boolean }[] };
+    const idxTargeted = body.polls.findIndex(p => p.id === targetedId);
+    const idxUniversal = body.polls.findIndex(p => p.id === universalId);
+    expect(idxTargeted).toBeGreaterThanOrEqual(0);
+    expect(idxUniversal).toBeGreaterThan(idxTargeted);
+    expect(body.polls[idxTargeted].targeted).toBe(true);
+    expect(body.polls[idxUniversal].targeted).toBe(false);
+    const embedUrl = new URL(body.polls[idxTargeted].embedUrl);
+    expect(embedUrl.pathname).toBe('/embed/' + targetedId);
+    expect(embedUrl.searchParams.get('chrome')).toBe('app');
+    expect(embedUrl.searchParams.get('channel')).toBe('appstore');
+  }
+  // Second iOS device + one Android APK device
+  expect((await fetchPage('/api/app/polls?app=beecount&channel=appstore&lang=zh', {
+    headers: { 'CF-Connecting-IP': '198.51.100.12', 'User-Agent': 'BeeCount/4.1 iOS' },
+  })).status).toBe(200);
+  const apkRes = await fetchPage('/api/app/polls?app=beecount&channel=apk&lang=zh', {
+    headers: { 'CF-Connecting-IP': '198.51.100.21', 'User-Agent': 'BeeCount/4.1 Android' },
+  });
+  expect(apkRes.status).toBe(200);
+  const apkBody = await apkRes.json() as { polls: { id: string }[] };
+  expect(apkBody.polls.map(p => p.id)).not.toContain(targetedId);
+  expect(apkBody.polls.map(p => p.id)).toContain(universalId);
+
+  // Unregistered app or channel must NOT pollute passive metrics
+  expect((await fetchPage('/api/app/polls?app=unregistered&channel=apk')).status).toBe(200);
+  expect((await fetchPage('/api/app/polls?app=beecount&channel=bogus')).status).toBe(200);
+
+  // chrome=app strips embed toolbar and external share tail
+  const embedHtml = await (await fetchPage(`/embed/${targetedId}?src=app&chrome=app&lang=zh`)).text();
+  expect(embedHtml).not.toContain('embed-display');
+  expect(embedHtml).not.toContain('page-tail');
+  expect(embedHtml).not.toContain('/share');
+
+  const rows = (await db.prepare(
+    'SELECT app, channel, os, requests, est_dau FROM app_metrics_daily ORDER BY channel'
+  ).all()).results;
+  expect(rows).toEqual([
+    { app: 'beecount', channel: 'apk', os: 'Android', requests: 1, est_dau: 1 },
+    { app: 'beecount', channel: 'appstore', os: 'iOS', requests: 3, est_dau: 2 },
+  ]);
+
+  // Verify no raw IP is stored in app_seen_daily
+  const seenHashes = (await db.prepare('SELECT day_hash FROM app_seen_daily').all()).results as { day_hash: string }[];
+  expect(seenHashes).toHaveLength(3);
+  for (const row of seenHashes) {
+    expect(row.day_hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(row.day_hash).not.toContain('198.51.100');
+  }
+
+  // Admin /admin/apps requires auth and renders report
+  expect((await fetchPage('/admin/apps')).status).toBe(302);
+  const adminApps = await fetchPage('/admin/apps?app=beecount&days=7&lang=zh', asAdmin());
+  expect(adminApps.status).toBe(200);
+  const adminHtml = await adminApps.text();
+  expect(adminHtml).toContain('应用活度');
+  expect(adminHtml).toContain('67 : 33');
+  expect(adminHtml).toContain('App Store');
+
+  // Cron prunes stale app_seen_daily (>2 days old) while preserving app_metrics_daily
+  await db.prepare(
+    "INSERT INTO app_seen_daily(day, app, channel, os, day_hash) VALUES('2020-01-01', 'beecount', 'apk', 'Android', 'oldhash')"
+  ).run();
+  const cronRes = await post('/admin/cron/run', {}, adminCookie);
+  expect(cronRes.status).toBe(200);
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM app_seen_daily WHERE day='2020-01-01'").first('n')).toBe(0);
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_metrics_daily').first('n')).toBe(2);
+});
+
+it('returns the app poll feed without writing activity when metrics are disabled', async () => {
+  const pollId = await createAdminPoll({ apps: 'beecount', channels: 'appstore' });
+  const activityTables = ['app_metrics_daily', 'app_metrics_period', 'app_seen_daily'];
+  async function readActivity() {
+    const results = await db.batch(activityTables.map((table) => db.prepare(`SELECT * FROM ${table}`)));
+    return results.map((result) => result.results);
+  }
+  const before = await readActivity();
+  const env = { DB: db, ADMIN_KEY: password, SERVER_SALT: 'local-regression-salt', APP_METRICS_ENABLED: 'false' };
+  const feed = origin + '/api/app/polls?app=beecount&channel=appstore';
+  for (const suffix of ['', '&nd=1&nw=1&nm=1&opens=1']) {
+    const response = await api.fetch(new Request(feed + suffix), env);
+    expect(response.status).toBe(200);
+    const body = await response.json() as { polls: { id: string }[] };
+    expect(body.polls.map((poll) => poll.id)).toContain(pollId);
+  }
+  expect(await readActivity()).toEqual(before);
+});
+
+it('records zero-ID Scheme B DAU/WAU/MAU, daily opens, offline backfill, filters and CSV export', async () => {
+  await db.prepare('DELETE FROM app_metrics_daily').run();
+  await db.prepare('DELETE FROM app_metrics_period').run();
+  await db.prepare('DELETE FROM app_seen_daily').run();
+
+  const todayMs = Math.floor(Date.now() / 86400000) * 86400000;
+  const yesterday = new Date(todayMs - 86400000).toISOString().slice(0, 10);
+  const tooOld = new Date(todayMs - 14 * 86400000).toISOString().slice(0, 10);
+
+  // First sync from an iOS App Store client: new day/week/month, 3 opens today, 4 offline opens yesterday (+ rejected 14d-old backfill)
+  const res1 = await fetchPage(
+    `/api/app/polls?app=beecount&channel=appstore&nd=1&nw=1&nm=1&opens=3&backfill=${yesterday}:4:1,${tooOld}:9:1`,
+    { headers: { 'CF-Connecting-IP': '198.51.100.77' } }
+  );
+  expect(res1.status).toBe(200);
+
+  // Second sync same day from same client: nd=0, nw=0, nm=0, 2 additional opens
+  expect((await fetchPage('/api/app/polls?app=beecount&channel=appstore&nd=0&nw=0&nm=0&opens=2')).status).toBe(200);
+
+  // Android APK client: new day/week/month, 5 opens
+  expect((await fetchPage('/api/app/polls?app=beecount&channel=apk&nd=1&nw=1&nm=1&opens=5')).status).toBe(200);
+
+  // Scheme B must NEVER touch app_seen_daily
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_seen_daily').first('n')).toBe(0);
+
+  // Check daily aggregation (including yesterday's offline backfill, excluding 14d-old entry)
+  const daily = (await db.prepare(
+    'SELECT day, channel, os, requests, est_dau, opens FROM app_metrics_daily ORDER BY day, channel'
+  ).all()).results as { day: string; channel: string; os: string; requests: number; est_dau: number; opens: number }[];
+  const today = new Date(todayMs).toISOString().slice(0, 10);
+  expect(daily).toEqual([
+    { day: yesterday, channel: 'appstore', os: 'iOS', requests: 0, est_dau: 1, opens: 4 },
+    { day: today, channel: 'apk', os: 'Android', requests: 1, est_dau: 1, opens: 5 },
+    { day: today, channel: 'appstore', os: 'iOS', requests: 2, est_dau: 1, opens: 5 },
+  ]);
+
+  // Check monthly MAU & opens (includes backfilled opens)
+  const monthKey = today.slice(0, 7);
+  const monthly = (await db.prepare(
+    "SELECT channel, active, opens, requests FROM app_metrics_period WHERE granularity='month' AND period=? ORDER BY channel"
+  ).bind(monthKey).all()).results;
+  const expectedAppstoreMonthOpens = yesterday.slice(0, 7) === monthKey ? 9 : 5;
+  expect(monthly).toEqual([
+    { channel: 'apk', active: 1, opens: 5, requests: 1 },
+    { channel: 'appstore', active: 1, opens: expectedAppstoreMonthOpens, requests: 2 },
+  ]);
+
+  // Dashboard filters by OS & channel and renders WAU/MAU/opens sections
+  const iosHtml = await (await fetchPage('/admin/apps?app=beecount&os=iOS&days=30&lang=zh', asAdmin())).text();
+  expect(iosHtml).toContain('月活走势（MAU · 近 6 个月）');
+  expect(iosHtml).toContain('周活走势（WAU · 近 8 周）');
+  expect(iosHtml).toContain('导出 CSV ↓');
+
+  // CSV export requires auth and returns filtered rows
+  expect((await fetchPage('/admin/apps/export')).status).toBe(401);
+  const csvRes = await fetchPage('/admin/apps/export?app=beecount&os=iOS&days=7&lang=en', asAdmin());
+  expect(csvRes.status).toBe(200);
+  const csvText = await csvRes.text();
+  expect(csvText).toContain('Date (UTC),App,Platform,Channel,DAU,Opens,Opens/DAU,Requests');
+  expect(csvText).toContain(`${today},beecount,iOS,appstore,1,5,5.0,2`);
+  expect(csvText).toContain(`${yesterday},beecount,iOS,appstore,1,4,4.0,0`);
+  expect(csvText).not.toContain(',apk,');
+});

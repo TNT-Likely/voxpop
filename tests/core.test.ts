@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parsePollInput } from '../src/lib/parse';
 import { validateAnswers } from '../src/lib/validate';
-import { cleanDim, clampInt, isClosed, parseOptionLines } from '../src/lib/util';
+import { cleanDim, clampInt, fmtDate, isClosed, parseOptionLines } from '../src/lib/util';
 import { voterHash } from '../src/lib/identity';
 import type { Env, OptionRow, PollRow, QuestionRow } from '../src/types';
 
@@ -41,6 +41,13 @@ describe('parsePollInput', () => {
   it('题目数量上限', () => {
     const many = { title: 't', questions: Array.from({ length: 21 }, () => q()) };
     expect(parsePollInput({ ...many }).error).toBe('too_many_questions');
+  });
+
+  it('拒绝无法在日期控件中表示的截止时间，并能展示异常旧记录', () => {
+    const body = { title: '截止日期', questions: [q()] };
+    expect(parsePollInput({ ...body, closeAt: 253402300800 }).error).toBe('bad_deadline');
+    expect(parsePollInput({ ...body, closeAt: 253402300799 }).error).toBeUndefined();
+    expect(fmtDate(Number.MAX_SAFE_INTEGER, 'zh')).toBe('-');
   });
 
   it('选择/级联题至少两个选项', () => {
@@ -212,7 +219,7 @@ const env = { SERVER_SALT: 'test-salt' } as Env;
 const poll: PollRow = {
   id: 'p1', title: '', description: '', dedup_mode: 'device', result_policy: 'after_vote',
   status: 'open', close_at: null, extra_keys: '', accent: '', visibility: 'listed',
-  creator_hash: '', channels: '', apps: '', created_at: 0, closed_at: null,
+  creator_hash: '', owner_browser_hash: '', owner_link_nonce: '', channels: '', apps: '', created_at: 0, closed_at: null,
 };
 
 describe('voterHash', () => {

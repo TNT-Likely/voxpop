@@ -1,116 +1,101 @@
 # VoxPop 🗳️
 
-> **VoxPop** (vox populi, the voice of the people) — an open-source poll & survey service that runs entirely on Cloudflare's **free tier**: self-host in 5 minutes, free forever, with built-in duplicate-voting protection, lightweight analytics, and one-line embedding into any webpage.
+VoxPop is a self-hosted bilingual poll service for Cloudflare Workers and D1. Create and test surveys in your browser, collect responses through a link, QR code or website embed, and review results in the workspace. It is designed for Cloudflare’s free-tier allowances. [中文指南](README.md)
 
-[English](README.en.md) | [中文](README.md)
+[Demo](https://voxpop-demo.sunxiaoyes.workers.dev) · [Embed documentation](packages/voxpop-embed/README.md)
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/TNT-Likely/voxpop)
 
-**Live demo**: [voxpop-demo.sunxiaoyes.workers.dev](https://voxpop-demo.sunxiaoyes.workers.dev) (seeded with sample data — vote freely)
-
 ## Preview
 
-![Voting flow](.github/assets/demo.gif)
+![Explore polls](.github/assets/home.png)
 
-| Light | Dark |
-|---|---|
-| ![Poll page, light](.github/assets/poll-light.png) | ![Poll page, dark](.github/assets/poll-dark.png) |
+| Mobile · light | Mobile · dark |
+| --- | --- |
+| ![Answering a poll in light mode](.github/assets/poll-light.png) | ![Answering a poll in dark mode](.github/assets/poll-dark.png) |
 
-Live results: they update right below the form as votes come in.
+## Create and take a poll
 
-![Live results](.github/assets/live-results.png)
+1. Open `/new` and choose a blank poll, feature vote, release feedback or event preferences template. Write the Chinese content and add English translations wherever needed. Missing translations fall back to the corresponding Chinese text.
+2. Add single-choice, multiple-choice, cascading (up to three levels) or free-text questions. Reorder questions, make them optional or required, and set answer limits. The editor saves drafts in the current browser.
+3. Show results immediately, after submitting a response, or after the poll closes. Set an optional closing date and accent color. Try the form in Preview, then publish.
+4. Share `/p/<id>` or download a QR invitation poster. Participants can resume after refreshing the same tab and receive a receipt after submission. Once results are visible, select a question to create a PNG poster with counts and percentages. The denominator is the number of people who answered that question, so multiple-choice percentages can add up to more than 100%.
 
-## Features
+Publicly created polls are available by link. Each source can create five polls per UTC day, counted using an HMAC of the originating IP address. Administrators can list a poll on Explore or target it to an app and channel. The language switch remembers your choice. Links can also specify `?lang=en` or `?lang=zh`. Appearance options include system, light and dark.
 
-- **Four question types**: single choice / multiple choice / cascading select (up to 3 levels) / free text
-- **Four-layer duplicate-voting protection**: Turnstile → first-party cookie + HMAC fingerprint → transactional pre-check → DB unique constraint
-- **Built-in lightweight analytics**: PV/UV, country, device, browser, OS, referrer, time-of-day, plus **custom dimensions** passed from your app via URL params (whitelisted per poll)
-- **Bilingual UI**: auto-detected via Accept-Language, switchable with `?lang=en|zh`
-- **Light & dark themes**: follows the system + manual three-state toggle (auto / light / dark); embeds can force `?theme=dark`
-- **Accent color injection**: per-poll accent color; embeds can override with `?accent=RRGGBB`; posters follow
-- **Responsive**: mobile / iPad / desktop
-- **QR share poster**: one-click shareable image with QR code on the results page
-- **Self-serve polls**: create from the public `/new` page (Turnstile + 5 per device per day, unlisted by default — an admin can list them)
-- **App discovery API**: `GET /api/app/polls?app=&channel=` with two-dimensional **app × channel targeting** (free-form tags, e.g. `appstore` / `ipa` / `apk` / `googleplay`) for in-app poll banners
-- **One-line embedding**: `embed.js` iframe with auto-height
-- **Zero cost**: Workers + D1 + Turnstile all fit inside Cloudflare's free tier — no VPS needed
-- **Privacy friendly**: no raw IPs or UAs stored — only HMAC digests and enums, no PII
-- **Minimal dependencies**: vanilla JS frontend; Hono is the only runtime dependency
+Open My polls in the browser where you published a new self-service poll to view results, export responses, or close it. Save the private management link to manage it on another device. Replacing that link revokes the old link and access granted through it.
 
-## Deploy
+## Workspace
 
-Prerequisites: a Cloudflare account (free plan works) + Node.js 20+.
+Sign in to `/admin` with `ADMIN_KEY`. Search polls by title and filter by status, visibility, app or channel. Open a poll to use its four tabs.
+
+| Tab | What you can do |
+| --- | --- |
+| Results | Compare responses and pageviews over 7 or 14 days, inspect per-question totals and percentages, read written answers, and export JSON or CSV with full cascading option paths. |
+| Audience | See device, language, browser, operating system and region breakdowns. Compare choices by device or language and review channel responses and allowed custom dimensions. |
+| Distribution | Copy participant links and embed code, download the QR poster, try wide and phone-sized embeds, and see why each App channel can or cannot discover the poll. |
+| Settings | Change visibility, closing date, accent, English title and targeting. Close, reopen or duplicate a poll. |
+
+Signed-in administrators can view and export written answers. New self-service polls tell participants before they answer that the creator can also read written responses. Public results show the number of written answers. D1 saves the response, its answers and its submission event in a single transaction. Duplicate-response protection uses optional Turnstile verification, a visitor cookie and HMAC identity, a pre-insert check, and the unique constraint on `responses(poll_id, voter_hash)`.
+
+Analytics record anonymous visitor IDs, referring hosts and categorical dimensions. The identity calculation uses the IP address and User-Agent, while the analytics database stores their derived values. A daily UTC job aggregates views and submissions. Raw events are retained for 180 days and older daily totals continue to count toward historical views.
+
+## Run locally
+
+Use Node.js 20.19+ on the 20.x line, 22.12+ on 22.x, or Node.js 24. Copy and edit `.dev.vars` to set your local admin password (`ADMIN_KEY`) and a separate random value for `SERVER_SALT`.
 
 ```bash
 git clone https://github.com/TNT-Likely/voxpop.git
 cd voxpop
 npm install
-npx wrangler d1 create voxpop    # fill the output database_id into wrangler.jsonc
-cp .dev.vars.example .dev.vars   # local dev config
-npm run db:local                 # init local DB (remote: npm run db:remote)
-
-# Production secrets (admin password + HMAC salt)
-npx wrangler secret put ADMIN_KEY
-npx wrangler secret put SERVER_SALT
-# Optional: create a free Turnstile site in the Cloudflare dashboard, then:
-# npx wrangler secret put TURNSTILE_SECRET_KEY and add the site key to vars in wrangler.jsonc
-
-npm run deploy
+cp .dev.vars.example .dev.vars
+npm run db:local
+npm run dev
 ```
 
-Admin UI: `https://<your-domain>/admin` — sign in with `ADMIN_KEY` to create polls, view stats, and grab embed codes.
+Open `http://localhost:8787`. Run `npm run typecheck` to check the TypeScript code and `npm test` for unit tests, local D1 migration tests and Worker API regressions.
 
-### One-click deploy (Deploy to Cloudflare)
+## Self-hosting and upgrades
 
-Click the Deploy button above — Cloudflare clones the repo and provisions the Worker + D1. Then finish with three steps:
+1. Sign in to your Cloudflare account. Create D1 for a new installation, or use the existing database when upgrading.
 
-```bash
-npx wrangler secret put ADMIN_KEY     # admin UI password
-npx wrangler secret put SERVER_SALT   # long random string (HMAC salt)
-npx wrangler d1 execute voxpop --remote --file=./migrations/0001_init.sql  # init schema
-```
+   ```bash
+   npx wrangler login
+   npx wrangler d1 create voxpop
+   ```
 
-### Enabling Turnstile (optional, free)
+2. Update `wrangler.jsonc` with your Worker name, D1 `database_name` and `database_id`, and custom domain. Keep the D1 binding named `DB`. Remove the example `routes` if you only use `workers.dev`. If the Deploy to Cloudflare button provisioned resources, use their assigned names and database ID.
+3. For the first deployment, migrate the remote database, set the Worker secrets and deploy. For later upgrades, keep the existing `SERVER_SALT`, run the remote migration command and deploy the updated Worker.
 
-The verification code is built in and skipped until keys are configured. To enable:
+   ```bash
+   npm run db:remote
+   npx wrangler secret put ADMIN_KEY
+   npx wrangler secret put SERVER_SALT
+   npm run deploy
+   ```
 
-1. Cloudflare dashboard → **Turnstile** → Add site: use both hostnames (custom domain + workers.dev), Managed or Invisible mode, and grab the Site Key / Secret Key;
-2. `npx wrangler secret put TURNSTILE_SECRET_KEY`;
-3. Add `"TURNSTILE_SITE_KEY": "0x..."` to `vars` in `wrangler.jsonc` and `npm run deploy` again.
+`npm run db:local` and `npm run db:remote` apply pending files in `migrations/` in order to the selected database. If an older installation applied `0001_init.sql` or later SQL files manually, the script recognizes completed schemas, records those filenames in Wrangler’s `d1_migrations` table, and continues the upgrade. Re-running it preserves responses and settings. An interrupted manual migration produces an error identifying the missing schema items so you can repair them and retry.
 
-## Embedding
+To enable Turnstile, create a site for the hostnames of your own deployment. Put its `TURNSTILE_SITE_KEY` in the `vars` section of `wrangler.jsonc`, set its private key with `npx wrangler secret put TURNSTILE_SECRET_KEY`, then deploy. Clear or replace the sample site key when setting up your own deployment.
 
-The admin poll page shows a ready-made embed snippet, equivalent to:
+The hosted demo and BeeCount each have their own Worker and D1 database. Migrate each database, deploy `voxpop-demo` using the demo configuration, then run `npm run deploy -- --env beecount` for `voxpop.beejz.com`. BeeCount’s existing daily Cron invokes the demo’s `DailyMaintenance` entrypoint through the `DEMO_MAINTENANCE` service binding. Each instance aggregates its own data. Single-instance installations use the default deployment command above.
+
+## Website and app integration
+
+The Distribution tab provides script, npm and iframe examples. Replace the origin with your VoxPop host and `POLL_ID` with the poll ID. The script adjusts the iframe height as the content changes.
 
 ```html
-<script src="https://<your-domain>/embed.js"></script>
-<div class="voxpop-poll" data-poll="<pollId>"></div>
+<div class="voxpop-poll" data-poll="POLL_ID" data-lang="en"></div>
+<script defer src="https://polls.example.com/embed.js"></script>
 ```
 
-Or via npm (bundler / UMD friendly):
+`GET /api/app/polls?app=beecount&channel=ipa&lang=en` returns open polls that match that entry point. Each item includes a localized title and a participant `url`. Manage app and channel tags in the workspace. Leaving a dimension empty makes the poll eligible for any value of that dimension. `GET /api/polls/<id>/results?lang=en` returns results according to the poll’s visibility policy and returns `403` while access is restricted.
 
-```bash
-npm install voxpop-embed
-```
+Add `app,channel` to Allowed analytics dimensions in the poll’s Settings to identify registered apps and channels from participation links. In Audience, see successful response counts by channel alongside sampled views still in retention. Responses without attribution appear under Unknown source.
 
-```js
-import VoxPop from 'voxpop-embed';
-VoxPop.mount(document.querySelector('#box'), { host: 'https://<your-domain>', poll: '<pollId>' });
-```
+## Stack
 
-## Local development
-
-```bash
-npm run dev          # http://localhost:8787
-npm run typecheck
-npm test
-```
-
-What's inside: four question types (cascading / text included), four-layer duplicate protection, a Turnstile switch, analytics with custom-dimension whitelisting, daily Cron rollups (raw events kept 180 days), Chart.js admin dashboards, JSON/CSV export, and embed.js.
-
-## Tech stack
-
-Cloudflare Workers (Hono + TypeScript SSR + Static Assets) · D1 (SQLite) · Turnstile (optional) · vanilla JS frontend — Hono is the only runtime dependency.
+Cloudflare Workers, D1, optional Turnstile, and server-rendered HTML with Hono and TypeScript. The site serves its own interface, charts and QR code assets.
 
 ## License
 

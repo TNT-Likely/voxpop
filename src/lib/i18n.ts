@@ -70,6 +70,7 @@ export const DICT: Record<string, Entry> = {
   resultsHidden: { zh: '结果暂不可见', en: 'Results are not visible yet' },
   alreadyResponded: { zh: '请勿重复提交', en: 'Duplicate submission' },
   captchaFailed: { zh: '人机校验未通过，请重试', en: 'CAPTCHA failed. Please retry.' },
+  captchaUnavailable: { zh: '人机验证暂不可用，请联系站点管理员检查验证密钥。', en: 'Verification is unavailable. Ask the site administrator to check the verification keys.' },
   missingAnswer: { zh: '还有必答题未完成', en: 'Required answers are missing' },
   textTooLong: { zh: '文本超出长度限制', en: 'Text exceeds the length limit' },
   tooManyChoices: { zh: '超出了可选项数上限', en: 'Too many choices selected' },
@@ -192,8 +193,14 @@ export const DICT: Record<string, Entry> = {
   optionsTooFew: { zh: '每道选择 / 级联题至少需要两个选项', en: 'Choice questions need at least two options' },
   levelTooDeep: { zh: '级联选项最深 3 层', en: 'Cascade options can be at most 3 levels deep' },
   badIndent: { zh: '只有级联题支持缩进子选项', en: 'Only cascade questions support indented sub-options' },
+  badDeadline: { zh: '请选择未来的截止时间', en: 'Choose a future closing time' },
+  badQuestion: { zh: '请检查题型和选项内容', en: 'Check the question type and options' },
+  optionsTooMany: { zh: '每道选择题最多 200 个选项', en: 'Use at most 200 options per question' },
   tooManyQuestions: { zh: '问卷需要 1 ~ 20 道题', en: 'A poll needs 1-20 questions' },
   createFailed: { zh: '创建失败', en: 'Failed to create' },
+  creatorCookiesRequired: { zh: '请允许本站 Cookie 并刷新页面，以便发布后管理问卷。', en: 'Allow cookies for this site and reload to manage the poll after publishing.' },
+  creatorTextNotice: { zh: '文字答复仅本卷发起人与站点管理员可见。请勿填写个人信息。', en: 'Written answers are visible to the poll creator and site administrators. Please omit personal information.' },
+  appSourceKeys: { zh: '添加 app、channel 以统计已登记的 App 渠道答卷。', en: 'Add app and channel to track responses from registered app channels.' },
 
   // 自助建票
   publicNewTitle: { zh: '创建问卷', en: 'Create a poll' },
@@ -205,7 +212,7 @@ export const DICT: Record<string, Entry> = {
     zh: '你对问卷内容负责，违规内容将被删除。',
     en: 'You are responsible for the content. Abusive polls will be removed.',
   },
-  dailyLimitNotice: { zh: '每设备每天最多 {n} 份', en: 'Up to {n} polls per device per day' },
+  dailyLimitNotice: { zh: '同一网络地址每天可创建 {n} 份，按 UTC 日期重置。', en: 'Each network address can create {n} polls per UTC day.' },
 };
 
 export function t(locale: Locale, key: string, vars?: Record<string, string | number>): string {
@@ -228,6 +235,18 @@ export function dictFor(locale: Locale): Record<string, string> {
 export function detectLocale(param: string | undefined, cookie: string | undefined, acceptLanguage: string | undefined): Locale {
   if (param === 'en' || param === 'zh') return param;
   if (cookie === 'en' || cookie === 'zh') return cookie;
-  const al = (acceptLanguage ?? '').toLowerCase();
-  return /(^|[,;])\s*en([-,;]|$)/.test(al) || al.startsWith('en') ? 'en' : 'zh';
+  let best: Locale = 'zh';
+  let priority = 0;
+  for (const range of (acceptLanguage ?? '').toLowerCase().split(',')) {
+    const [tag, ...params] = range.trim().split(';');
+    const language = tag.trim().split('-')[0];
+    if (language !== 'zh' && language !== 'en') continue;
+    const quality = params.map(p => p.trim()).find(p => p.startsWith('q='));
+    const weight = quality ? Number(quality.slice(2)) : 1;
+    if (weight > priority && weight <= 1) {
+      best = language;
+      priority = weight;
+    }
+  }
+  return best;
 }

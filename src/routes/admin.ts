@@ -1,260 +1,324 @@
-import { Hono } from 'hono';
-import type { Context } from 'hono';
+import { Hono, type Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
-import type { Env } from '../types';
-import { esc, hmacHex, nowSec } from '../lib/util';
-import { layout, notFoundBody } from '../lib/html';
-import { t } from '../lib/i18n';
+import type { Env, PollRow } from '../types';
+import { creationId, hmacHex, isAppTag, isMetricKey, MAX_DATE_SECONDS, nowSec } from '../lib/util';
+import { layout, notFoundBody, words } from '../lib/html';
+import { t, type Locale } from '../lib/i18n';
+import { localPath, localeOf } from '../lib/locale';
 import { parsePollInput } from '../lib/parse';
 import { runDailyRollup } from '../lib/cron';
 import {
   addRegistry, adminListPolls, buildResults, createPoll, dashboardStats, deletePoll, deleteRegistry,
-  exportPoll, exportPollCsv, getCrossAnalysis, getDailySeries, getPoll, getPollPageviews,
-  listRegistry, registryNameMaps, setPollApps, setPollChannels, setPollStatus, setPollTitleEn,
-  setPollVisibility, setPollAccent,
+  exportAppActivityCsv, exportPoll, exportPollCsv, getAppActivityReport, getAppSourceCounts, getBreakdown, getCrossAnalysis, getDailySeries, getOptionsByQuestionIds,
+  getPoll, getPollPageviews, getQuestions, listRegistry, pick, setPollStatus, setPollVisibility,
 } from '../lib/db';
-import { localeOf, newPollFormBody } from './pages';
-import { detailHtml, dashboardHtml, loginFormRaw, registryHtml, sanitizeTags } from './admin-views';
+import { curPath, editorPage } from './pages';
+import { appActivityHtml, dashboardHtml, dateValue, detailHtml, loginFormRaw, registryHtml, reportPath, settingsHtml, tags, type ReportTab } from './admin-views';
+import { audienceHtml, distributionHtml, resultsHtml } from './admin-report';
 
-export const admin = new Hono<{ Bindings: Env }>();
+type AdminEnv = { Bindings: Env };
+type AdminContext = Context<AdminEnv>;
+export const admin = new Hono<AdminEnv>();
+const assets = '<link rel="stylesheet" href="/assets/workspace.css"><script defer src="/assets/admin-results.js"></script>';
+const isKind = (s: string): s is 'app' | 'channel' => s === 'app' || s === 'channel';
 
-/* ---------- 登录态 ---------- */
-
-async function makeAdminToken(salt: string): Promise<string> {
+async function makeAdminToken(salt: string) {
   const exp = nowSec() + 7 * 86400;
-  return `${exp}.${await hmacHex(salt, 'admin|' + exp)}`;
+  return exp + '.' + await hmacHex(salt, 'admin|' + exp);
 }
-
-async function isAdmin(c: Context<{ Bindings: Env }>): Promise<boolean> {
+async function isAdmin(c: AdminContext) {
   const tok = getCookie(c, 'vp_admin');
-  if (!tok) return false;
-  const dot = tok.indexOf('.');
-  if (dot < 1) return false;
-  const exp = parseInt(tok.slice(0, dot), 10);
-  if (!Number.isFinite(exp) || exp < nowSec()) return false;
-  const sig = tok.slice(dot + 1);
-  return sig === (await hmacHex(c.env.SERVER_SALT, 'admin|' + exp));
+  if (!tok || !c.env.SERVER_SALT) return false;
+  const match = /^(\d{1,12})\.([a-f0-9]{64})$/.exec(tok);
+  if (!match || Number(match[1]) <= nowSec()) return false;
+  return match[2] === await hmacHex(c.env.SERVER_SALT, 'admin|' + match[1]);
 }
 
-/* ---------- 登录 / 登出 ---------- */
+// Only navigate back to GET destinations owned by the workspace.
+function destination(c: AdminContext, value: unknown) {
+  if (typeof value !== 'string' || !value.startsWith('/admin') || value.length > 2048) return '/admin';
+  const u = new URL(value, c.req.url);
+  if (u.origin !== new URL(c.req.url).origin || !/^\/admin(?:\/(?:new|registry|apps|p\/[a-zA-Z0-9_-]{1,64}))?$/.test(u.pathname)) return '/admin';
+  u.searchParams.delete('next');
+  return u.pathname + u.search;
+}
 
-admin.get('/admin', async (c) => {
-  const loc = localeOf(c);
-  if (!(await isAdmin(c))) {
-    return c.html(layout({ title: `${t(loc, 'adminTitle')} · 众声 VoxPop`, body: loginFormRaw(loc, ''), locale: loc, path: c.req.path }));
+admin.use('*', async (c, next) => {
+  if (!(c.req.path === '/admin' || c.req.path.startsWith('/admin/') || c.req.path.startsWith('/api/admin/'))) return next();
+  c.header('Cache-Control', 'private, no-store');
+  if (c.req.method === 'POST') {
+    const origin = c.req.header('Origin');
+    if ((origin && origin !== new URL(c.req.url).origin) || c.req.header('Sec-Fetch-Site') === 'cross-site') return c.json({ error: 'forbidden' }, 403);
   }
-  const [polls, stats] = await Promise.all([adminListPolls(c.env.DB), dashboardStats(c.env.DB)]);
-  return c.html(layout({ title: `${t(loc, 'adminTitle')} · 众声 VoxPop`, body: dashboardHtml(loc, polls, stats), locale: loc, path: c.req.path }));
+  if (c.req.path === '/admin/login' || c.req.path === '/admin/logout') return next();
+  if ((c.req.path === '/admin' && c.req.method === 'GET') || await isAdmin(c)) return next();
+  if (c.req.method === 'GET' && !c.req.path.endsWith('/export') && c.req.path.startsWith('/admin/')) {
+    return c.redirect(localPath('/admin?next=' + encodeURIComponent(curPath(c)), localeOf(c)));
+  }
+  return c.json({ error: 'unauthorized' }, 401);
 });
 
-admin.post('/admin/login', async (c) => {
+const registry = async (db: D1Database, loc: Locale) => {
+  const [apps, channels] = await Promise.all([listRegistry(db, 'app'), listRegistry(db, 'channel')]);
+  // Translate only the original seeded labels. Names supplied by a deployment keep their wording.
+  const names: Record<string, string> = { 'APK（直装）': 'APK (direct install)', 'IPA（自签）': 'IPA (self-signed)' };
+  return { apps, channels: loc === 'zh' ? channels : channels.map(x => ({ ...x, name: Object.hasOwn(names, x.name) ? names[x.name] : x.name })) };
+};
+function missing(c: AdminContext) {
   const loc = localeOf(c);
-  const ip = c.req.header('CF-Connecting-IP') ?? '0.0.0.0';
+  return c.html(layout({ title: '404 · VoxPop', body: notFoundBody(loc), locale: loc, path: curPath(c) }), 404);
+}
+function login(c: AdminContext, error: string, next: string, code: 200 | 401 | 429 = 200) {
+  const loc = localeOf(c), title = words(loc)('管理工作台', 'Workspace');
+  const path = next === '/admin' ? '/admin' : '/admin?next=' + encodeURIComponent(next);
+  return c.html(layout({ title: title + ' · VoxPop', body: loginFormRaw(loc, error, next), locale: loc, path, width: 'narrow', head: assets }), code);
+}
+function redirect(c: AdminContext, path: string, notice?: string) {
+  const u = new URL(path, c.req.url);
+  if (notice) u.searchParams.set('notice', notice);
+  return c.redirect(localPath(u.pathname + u.search, localeOf(c)), 303);
+}
+
+admin.get('/admin', async c => {
+  if (!await isAdmin(c)) return login(c, '', destination(c, c.req.query('next')));
+  const loc = localeOf(c), l = words(loc), db = c.env.DB;
+  const q = c.req.query();
+  const page = Number(q.page);
+  const filters = {
+    search: (q.search || '').trim().slice(0, 100),
+    status: ['open', 'closed', 'expired'].includes(q.status) ? q.status : '',
+    visibility: ['listed', 'unlisted'].includes(q.visibility) ? q.visibility : '',
+    app: isAppTag(q.app) ? q.app : '', channel: isAppTag(q.channel) ? q.channel : '',
+    page: Number.isSafeInteger(page) && page > 0 ? page : 1,
+  };
+  const [result, stats, lists] = await Promise.all([adminListPolls(db, filters), dashboardStats(db), registry(db, loc)]);
+  return c.html(layout({ title: l('管理工作台', 'Workspace') + ' · VoxPop', body: dashboardHtml(loc, filters, result, stats, lists, q.notice), locale: loc, path: curPath(c), head: assets }));
+});
+
+admin.post('/admin/login', async c => {
+  const form = await c.req.parseBody(), loc = localeOf(c), target = destination(c, form.next);
   if (c.env.RL_LOGIN) {
     try {
-      const rl = await c.env.RL_LOGIN.limit({ key: 'login:' + ip });
-      if (!rl.success) {
-        return c.html(
-          layout({ title: `${t(loc, 'adminTitle')} · 众声 VoxPop`, body: loginFormRaw(loc, t(loc, 'tooManyRequests')), locale: loc, path: c.req.path }),
-          429
-        );
-      }
-    } catch {
-      // 限流不可用时放行
-    }
+      const rl = await c.env.RL_LOGIN.limit({ key: 'login:' + (c.req.header('CF-Connecting-IP') || '0.0.0.0') });
+      if (!rl.success) return login(c, t(loc, 'tooManyRequests'), target, 429);
+    } catch { /* Keep the existing login fallback when the rate limiter is unavailable. */ }
   }
-  const form = await c.req.parseBody();
-  const password = String(form['password'] ?? '');
-  if (!password || password !== c.env.ADMIN_KEY) {
-    return c.html(
-      layout({ title: `${t(loc, 'adminTitle')} · 众声 VoxPop`, body: loginFormRaw(loc, t(loc, 'wrongKey')), locale: loc, path: c.req.path }),
-      401
-    );
-  }
-  setCookie(c, 'vp_admin', await makeAdminToken(c.env.SERVER_SALT), {
-    path: '/', maxAge: 7 * 86400, httpOnly: true, sameSite: 'Strict', secure: true,
-  });
-  return c.redirect('/admin');
+  if (!c.env.SERVER_SALT || !c.env.ADMIN_KEY || form.password !== c.env.ADMIN_KEY) return login(c, t(loc, 'wrongKey'), target, 401);
+  setCookie(c, 'vp_admin', await makeAdminToken(c.env.SERVER_SALT), { path: '/', maxAge: 7 * 86400, httpOnly: true, sameSite: 'Strict', secure: true });
+  return redirect(c, target);
+});
+admin.post('/admin/logout', c => { deleteCookie(c, 'vp_admin', { path: '/' }); return redirect(c, '/admin'); });
+
+async function duplicate(db: D1Database, p: PollRow) {
+  const qs = await getQuestions(db, p.id);
+  const options = await getOptionsByQuestionIds(db, qs.map(q => q.id));
+  const pair = (zh: string, en: string) => ({ zh, en });
+  return {
+    template: 'blank', title: pair(p.title.slice(0, 75) + '（副本）', p.title_en ? p.title_en.slice(0, 73) + ' (copy)' : ''),
+    description: pair(p.description, p.description_en),
+    questions: qs.map(q => ({
+      id: q.id, type: q.type, title: pair(q.title, q.title_en), required: !!q.required,
+      maxChoices: q.max_choices || 2, maxLen: q.max_len || 200,
+      options: (options.get(q.id) || []).map(o => ({ id: o.id, label: pair(o.label, o.label_en), parentId: o.parent_id || '' })),
+    })),
+    policy: p.result_policy, close: '', accent: p.accent || '#f8c91c', listed: false,
+    apps: tags(p.apps), channels: tags(p.channels), keys: p.extra_keys,
+  };
+}
+admin.get('/admin/new', async c => {
+  const loc = localeOf(c), id = c.req.query('copy'), db = c.env.DB;
+  const [lists, poll] = await Promise.all([registry(db, loc), id ? getPoll(db, id) : null]);
+  if (id && !poll) return missing(c);
+  return editorPage(c, loc, lists, poll ? await duplicate(db, poll) : undefined);
 });
 
-admin.post('/admin/logout', (c) => {
-  deleteCookie(c, 'vp_admin', { path: '/' });
-  return c.redirect('/admin');
-});
-
-/* ---------- 新建问卷 ---------- */
-
-admin.get('/admin/new', async (c) => {
-  const loc = localeOf(c);
-  if (!(await isAdmin(c))) return c.redirect('/admin');
-  const registry = { apps: await listRegistry(c.env.DB, 'app'), channels: await listRegistry(c.env.DB, 'channel') };
-  const body = `
-  <div class="vp-admin-head">
-    <h1 class="vp-title">${esc(t(loc, 'createTitle'))}</h1>
-    <a class="vp-link" href="/admin">${esc(t(loc, 'backToList'))}</a>
-  </div>
-  ${newPollFormBody(loc, true, registry)}
-  <script src="/assets/admin.js" defer></script>`;
-  return c.html(layout({
-    title: `${t(loc, 'createTitle')} · 众声 VoxPop`,
-    body, locale: loc, path: c.req.path, createEndpoint: '/api/admin/polls',
-  }));
-});
-
-admin.post('/api/admin/polls', async (c) => {
-  if (!(await isAdmin(c))) return c.json({ error: 'unauthorized' }, 401);
+admin.post('/api/admin/polls', async c => {
   const raw = await c.req.json<Record<string, unknown>>().catch(() => null);
-  if (!raw) return c.json({ error: 'bad_request' }, 400);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return c.json({ error: 'bad_request' }, 400);
+  const db = c.env.DB, id = await creationId(c.env.SERVER_SALT, 'admin', raw.requestId);
+  if (id && await getPoll(db, id)) return c.json({ ok: true, id });
   const parsed = parsePollInput(raw, { allowExtraKeys: true });
-  if (parsed.error || !parsed.input) return c.json({ error: parsed.error ?? 'bad_request' }, 400);
+  if (!parsed.input || parsed.error) return c.json({ error: parsed.error || 'bad_request' }, 400);
+  parsed.input.creatorHash = '';
   try {
-    const id = await createPoll(c.env.DB, parsed.input);
-    return c.json({ ok: true, id });
+    return c.json({ ok: true, id: await createPoll(db, parsed.input, id) });
   } catch (e) {
-    console.error('voxpop createPoll failed:', e);
-    return c.json({ error: 'level_too_deep' }, 400);
+    if (id && await getPoll(db, id)) return c.json({ ok: true, id });
+    throw e;
   }
 });
 
-/* ---------- 标签注册表维护 ---------- */
-
-admin.get('/admin/registry', async (c) => {
-  const loc = localeOf(c);
-  if (!(await isAdmin(c))) return c.redirect('/admin');
-  const apps = await listRegistry(c.env.DB, 'app');
-  const channels = await listRegistry(c.env.DB, 'channel');
-  return c.html(layout({ title: `${t(loc, 'registryTitle')} · 众声 VoxPop`, body: registryHtml(loc, apps, channels), locale: loc, path: c.req.path }));
-});
-
-admin.post('/admin/registry/add', async (c) => {
-  if (await adminGuard(c)) return c.redirect('/admin');
-  const form = await c.req.parseBody();
-  const kind = String(form['kind'] ?? '');
-  const slug = String(form['slug'] ?? '').trim().toLowerCase();
-  const name = String(form['name'] ?? '').trim().slice(0, 32);
-  if ((kind === 'app' || kind === 'channel') && /^[a-z0-9_-]{1,32}$/.test(slug) && name) {
-    await addRegistry(c.env.DB, kind, slug, name);
-  }
-  return c.redirect('/admin/registry');
-});
-
-admin.post('/admin/registry/delete', async (c) => {
-  if (await adminGuard(c)) return c.redirect('/admin');
-  const form = await c.req.parseBody();
-  const kind = String(form['kind'] ?? '');
-  const slug = String(form['slug'] ?? '').trim().toLowerCase();
-  if ((kind === 'app' || kind === 'channel') && /^[a-z0-9_-]{1,32}$/.test(slug)) {
-    await deleteRegistry(c.env.DB, kind, slug);
-  }
-  return c.redirect('/admin/registry');
-});
-
-/* ---------- 状态 / 删除 / 收录 / 发布设置 / 导出 / Cron ---------- */
-
-admin.post('/admin/polls/:id/open', async (c) => {
-  if (await adminGuard(c)) return c.redirect('/admin');
-  await setPollStatus(c.env.DB, c.req.param('id'), 'open');
-  return c.redirect('/admin');
-});
-
-admin.post('/admin/polls/:id/close', async (c) => {
-  if (await adminGuard(c)) return c.redirect('/admin');
-  await setPollStatus(c.env.DB, c.req.param('id'), 'closed');
-  return c.redirect(`/admin/p/${c.req.param('id')}`);
-});
-
-admin.post('/admin/polls/:id/delete', async (c) => {
-  if (await adminGuard(c)) return c.redirect('/admin');
-  await deletePoll(c.env.DB, c.req.param('id'));
-  return c.redirect('/admin');
-});
-
-admin.post('/admin/polls/:id/list', async (c) => {
-  if (await adminGuard(c)) return c.redirect('/admin');
-  await setPollVisibility(c.env.DB, c.req.param('id'), 'listed');
-  return c.redirect('/admin');
-});
-
-admin.post('/admin/polls/:id/unlist', async (c) => {
-  if (await adminGuard(c)) return c.redirect('/admin');
-  await setPollVisibility(c.env.DB, c.req.param('id'), 'unlisted');
-  return c.redirect('/admin');
-});
-
-admin.post('/admin/polls/:id/meta', async (c) => {
-  if (await adminGuard(c)) return c.redirect('/admin');
-  const form = await c.req.parseBody();
-  const asList = (v: unknown): string[] => (Array.isArray(v) ? v : v ? [v] : []).map(String);
-  const accent = String(form['accent'] ?? '').replace('#', '');
-  if (/^[0-9a-fA-F]{6}$/i.test(accent)) {
-    await setPollAccent(c.env.DB, c.req.param('id'), '#' + accent.toLowerCase());
-  } else if (accent === '') {
-    await setPollAccent(c.env.DB, c.req.param('id'), '');
-  }
-  await setPollChannels(c.env.DB, c.req.param('id'), sanitizeTags(asList(form['channels']).join(',')));
-  await setPollApps(c.env.DB, c.req.param('id'), sanitizeTags(asList(form['apps']).join(',')));
-  const titleEn = String(form['titleEn'] ?? '').trim();
-  if (titleEn.length <= 80) await setPollTitleEn(c.env.DB, c.req.param('id'), titleEn);
-  return c.redirect(`/admin/p/${c.req.param('id')}`);
-});
-
-admin.get('/admin/polls/:id/export', async (c) => {
-  if (!(await isAdmin(c))) return c.json({ error: 'unauthorized' }, 401);
-  const id = c.req.param('id');
-  if (c.req.query('format') === 'csv') {
-    const csv = await exportPollCsv(c.env.DB, id);
-    if (csv == null) return c.json({ error: 'poll_not_found' }, 404);
-    return new Response(csv, {
-      headers: {
-        'content-type': 'text/csv; charset=utf-8',
-        'content-disposition': `attachment; filename="voxpop-${id}.csv"`,
-      },
-    });
-  }
-  const data = await exportPoll(c.env.DB, id);
-  if (!data) return c.json({ error: 'poll_not_found' }, 404);
-  return new Response(JSON.stringify(data, null, 2), {
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'content-disposition': `attachment; filename="voxpop-${id}.json"`,
-    },
-  });
-});
-
-// 手动触发一次日聚合（也用于部署后的首次回填与验证）
-admin.post('/admin/cron/run', async (c) => {
-  if (!(await isAdmin(c))) return c.json({ error: 'unauthorized' }, 401);
-  const r = await runDailyRollup(c.env);
-  return c.json({ ok: true, ...r });
-});
-
-async function adminGuard(c: Context<{ Bindings: Env }>): Promise<Response | null> {
-  if (await isAdmin(c)) return null;
-  return c.json({ error: 'unauthorized' }, 401);
+function appActivityParams(q: Record<string, string | undefined>) {
+  const app = isAppTag(q.app) ? q.app : '';
+  const channel = isAppTag(q.channel) ? q.channel : '';
+  const os = q.os && ['iOS', 'Android', 'Other'].includes(q.os) ? q.os : '';
+  const days = q.days === '90' ? 90 : q.days === '30' ? 30 : q.days === '14' ? 14 : 7;
+  return { app, channel, os, days };
 }
 
-/* ---------- 结果详情 ---------- */
-
-admin.get('/admin/p/:id', async (c) => {
-  const loc = localeOf(c);
-  if (!(await isAdmin(c))) return c.redirect('/admin');
-  const poll = await getPoll(c.env.DB, c.req.param('id'));
-  if (!poll) return c.html(layout({ title: '404 · 众声 VoxPop', body: notFoundBody(loc), locale: loc, path: c.req.path }), 404);
-  const results = await buildResults(c.env.DB, poll, true);
-  const [trend, pv, reg, regLists, crossData] = await Promise.all([
-    getDailySeries(c.env.DB, poll.id),
-    getPollPageviews(c.env.DB, poll.id),
-    registryNameMaps(c.env.DB),
-    Promise.all([listRegistry(c.env.DB, 'app'), listRegistry(c.env.DB, 'channel')]).then(([apps, channels]) => ({ apps, channels })),
-    getCrossAnalysis(c.env.DB, poll),
+admin.get('/admin/apps', async c => {
+  const loc = localeOf(c), params = appActivityParams(c.req.query());
+  const [report, reg] = await Promise.all([
+    getAppActivityReport(c.env.DB, { ...params, locale: loc }),
+    registry(c.env.DB, loc),
   ]);
-  const origin = new URL(c.req.url).origin;
   return c.html(layout({
-    title: `${t(loc, 'resultsTitle', { n: results.total, m: pv })} · 众声 VoxPop`,
-    body: detailHtml(loc, poll, results, origin, trend, pv, reg, regLists, crossData),
+    title: words(loc)('应用活度', 'App activity') + ' · VoxPop',
+    body: appActivityHtml(loc, report, reg, params),
     locale: loc,
-    path: c.req.path,
-    accent: poll.accent,
-    head: '<script src="https://cdn.jsdelivr.net/npm/chart.js@4" defer></script><script src="/assets/admin-results.js" defer></script>',
+    path: curPath(c),
+    head: assets,
   }));
+});
+
+admin.get('/admin/apps/export', async c => {
+  const loc = localeOf(c), params = appActivityParams(c.req.query());
+  const csv = await exportAppActivityCsv(c.env.DB, { ...params, locale: loc });
+  const suffix = [params.app || 'all', params.os || '', params.channel || '', `${params.days}d`].filter(Boolean).join('-');
+  return c.body(csv, 200, {
+    'content-type': 'text/csv; charset=utf-8',
+    'content-disposition': `attachment; filename="voxpop-app-activity-${suffix}.csv"`,
+  });
+});
+
+admin.get('/admin/registry', async c => {
+  const loc = localeOf(c);
+  return c.html(layout({ title: words(loc)('应用与渠道标签', 'App and channel tags') + ' · VoxPop', body: registryHtml(loc, await registry(c.env.DB, loc), c.req.query('notice')), locale: loc, path: curPath(c), head: assets }));
+});
+admin.post('/admin/registry/add', async c => {
+  const form = await c.req.parseBody(), kind = String(form.kind || '');
+  const slug = String(form.slug || '').trim().toLowerCase(), name = String(form.name || '').trim();
+  if (!isKind(kind) || !isAppTag(slug) || !name || name.length > 32) return redirect(c, '/admin/registry', 'invalid_tag');
+  await addRegistry(c.env.DB, kind, slug, name);
+  return redirect(c, '/admin/registry', 'tag_saved');
+});
+admin.post('/admin/registry/delete', async c => {
+  const form = await c.req.parseBody(), kind = String(form.kind || ''), slug = String(form.slug || '').trim().toLowerCase();
+  if (!isKind(kind) || !isAppTag(slug)) return redirect(c, '/admin/registry', 'invalid_tag');
+  try { await deleteRegistry(c.env.DB, kind, slug); }
+  catch (e) {
+    if (e instanceof Error && e.message === 'tag_in_use') return redirect(c, '/admin/registry', 'tag_in_use');
+    throw e;
+  }
+  return redirect(c, '/admin/registry', 'tag_removed');
+});
+
+// Preserve exact deadlines from older clients when a date control submits the same day.
+function readDeadline(form: Record<string, unknown>, current: number | null): number | null | 'invalid' {
+  if ('deadline' in form) {
+    const day = String(form.deadline || '');
+    if (!day) return null;
+    if (day === dateValue(current)) return current;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return 'invalid';
+    const n = Date.parse(day + 'T23:59:59Z') / 1000;
+    return Number.isSafeInteger(n) && dateValue(n) === day && n > nowSec() ? n : 'invalid';
+  }
+  if ('closeAt' in form) {
+    if (form.closeAt === '') return null;
+    const n = Number(form.closeAt);
+    return Number.isSafeInteger(n) && n <= MAX_DATE_SECONDS && (n === current || n > nowSec()) ? n : 'invalid';
+  }
+  return current;
+}
+
+admin.post('/admin/polls/:id/open', async c => {
+  const db = c.env.DB, id = c.req.param('id'), form = await c.req.parseBody();
+  const poll = await getPoll(db, id);
+  if (!poll) return missing(c);
+  const close = readDeadline(form, poll.close_at), path = reportPath(id, 'settings');
+  if (close === 'invalid' || (close !== null && close <= nowSec())) return redirect(c, path, 'bad_deadline');
+  // Recheck the saved deadline in the update. A concurrent save can change it after the form was read.
+  const result = await db.prepare(`UPDATE polls SET status='open', closed_at=NULL, close_at=?
+    WHERE id=? AND close_at IS ? AND (? IS NULL OR ?>unixepoch())`).bind(close, id, poll.close_at, close, close).run();
+  return redirect(c, path, result.meta.changes ? 'opened' : 'bad_deadline');
+});
+admin.post('/admin/polls/:id/close', async c => {
+  const id = c.req.param('id');
+  await setPollStatus(c.env.DB, id, 'closed');
+  return redirect(c, reportPath(id, 'settings'), 'closed');
+});
+admin.post('/admin/polls/:id/delete', async c => {
+  await deletePoll(c.env.DB, c.req.param('id'));
+  return redirect(c, '/admin', 'deleted');
+});
+for (const action of ['list', 'unlist'] as const) {
+  admin.post('/admin/polls/:id/' + action, async c => {
+    const id = c.req.param('id')!;
+    await setPollVisibility(c.env.DB, id, action === 'list' ? 'listed' : 'unlisted');
+    return redirect(c, reportPath(id, 'settings'), 'saved');
+  });
+}
+
+function parseList(raw: unknown, test: (key: string) => boolean) {
+  const input = Array.isArray(raw) ? raw : [raw || ''];
+  const parts = [...new Set(input.flatMap(v => String(v).split(/[\s,，]+/)).filter(Boolean))];
+  return parts.length <= 8 && parts.every(test) ? parts.join(',') : null;
+}
+admin.post('/admin/polls/:id/meta', async c => {
+  const id = c.req.param('id'), path = reportPath(id, 'settings'), form = await c.req.parseBody({ all: true }), db = c.env.DB;
+  const poll = await getPoll(db, id);
+  if (!poll) return missing(c);
+  const title = String(form.titleEn || '').trim(), accent = String(form.accent || '').trim().replace(/^#/, '').toLowerCase();
+  const apps = parseList(form.apps, isAppTag), channels = parseList(form.channels, isAppTag);
+  const keys = 'extraKeys' in form ? parseList(form.extraKeys, isMetricKey) : poll.extra_keys;
+  if (keys === null || apps === null || channels === null || title.length > 80 || (accent && !/^[0-9a-f]{6}$/.test(accent))) return redirect(c, path, 'invalid_settings');
+  const deadline = readDeadline(form, poll.close_at);
+  if (deadline === 'invalid') return redirect(c, path, 'bad_deadline');
+  const full = form.formVersion === '2';
+  // Older forms supplied apps/channels as unchecked checkboxes and omitted publication fields.
+  // Keep untouched modern fields at their current value in the same D1 statement.
+  await db.prepare(`UPDATE polls SET title_en=?,accent=?,apps=?,channels=?,
+      extra_keys=CASE WHEN ? THEN ? ELSE extra_keys END,
+      close_at=CASE WHEN ? THEN ? ELSE close_at END,
+      visibility=CASE WHEN ? THEN ? ELSE visibility END WHERE id=?`)
+    .bind(title, accent ? '#' + accent : '', apps, channels,
+      Number('extraKeys' in form), keys, Number(deadline !== poll.close_at), deadline,
+      Number(full || 'listed' in form), form.listed === '1' || form.listed === 'on' ? 'listed' : 'unlisted', id).run();
+  return redirect(c, path, 'saved');
+});
+
+admin.get('/admin/polls/:id/export', async c => {
+  const id = c.req.param('id'), csv = c.req.query('format') === 'csv';
+  const data = csv ? await exportPollCsv(c.env.DB, id, localeOf(c)) : await exportPoll(c.env.DB, id);
+  if (data == null) return c.json({ error: 'poll_not_found' }, 404);
+  return c.body(typeof data === 'string' ? data : JSON.stringify(data, null, 2), 200, {
+    'content-type': csv ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8',
+    'content-disposition': 'attachment; filename="voxpop-' + id + '.' + (csv ? 'csv' : 'json') + '"',
+  });
+});
+admin.post('/admin/cron/run', async c => c.json({ ok: true, ...await runDailyRollup(c.env) }));
+
+admin.get('/admin/p/:id', async c => {
+  const loc = localeOf(c), db = c.env.DB, p = await getPoll(db, c.req.param('id'));
+  if (!p) return missing(c);
+  const param = new URL(c.req.url).searchParams;
+  const tab = (['audience', 'distribution', 'settings'].find(k => k === param.get('tab')) || 'results') as ReportTab;
+  let content: string;
+  switch (tab) {
+    case 'results': {
+      const days = param.get('days') === '14' ? 14 : 7;
+      const [report, series, views] = await Promise.all([buildResults(db, p, true, loc), getDailySeries(db, p.id, days), getPollPageviews(db, p.id)]);
+      content = resultsHtml(loc, p, report, series, views);
+      break;
+    }
+    case 'audience': {
+      const compare = param.get('compare') === 'lang' ? 'lang' : 'device';
+      const [breakdown, cross, sources, reg] = await Promise.all([
+        getBreakdown(db, p.id), getCrossAnalysis(db, p, loc, compare), getAppSourceCounts(db, p.id), registry(db, loc),
+      ]);
+      content = audienceHtml(loc, p, breakdown, cross, param, sources, reg);
+      break;
+    }
+    case 'distribution': {
+      const reg = await registry(db, loc);
+      const selectedApp = param.get('app');
+      const app = selectedApp === '' || isAppTag(selectedApp) ? selectedApp : tags(p.apps)[0] ?? reg.apps[0]?.slug ?? '';
+      const selectedChannel = param.get('channel');
+      const channel = isAppTag(selectedChannel) ? selectedChannel : '';
+      content = distributionHtml(loc, p, reg, new URL(c.req.url).origin, app, channel);
+      break;
+    }
+    case 'settings': content = settingsHtml(loc, p, await registry(db, loc)); break;
+  }
+  return c.html(layout({ title: pick(loc, p.title, p.title_en) + ' · VoxPop', body: detailHtml(loc, p, tab, content, c.req.query('notice')), locale: loc, path: curPath(c), head: assets }));
 });

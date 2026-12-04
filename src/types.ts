@@ -1,5 +1,6 @@
 export type Env = {
   DB: D1Database;
+  DEMO_MAINTENANCE?: Service<import('./index').DailyMaintenance>;
   /** Rate Limiting binding（wrangler.jsonc ratelimits），不可用时为空 */
   RL?: { limit(input: { key: string }): Promise<{ success: boolean }> };
   /** 登录专用限流（更严格） */
@@ -9,6 +10,7 @@ export type Env = {
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   SAMPLE_RATE?: string;
+  APP_METRICS_ENABLED?: string;
 };
 
 export type QuestionType = 'single' | 'multi' | 'cascade' | 'text';
@@ -29,6 +31,8 @@ export interface PollRow {
   accent: string;
   visibility: 'listed' | 'unlisted';
   creator_hash: string;
+  owner_browser_hash: string;
+  owner_link_nonce: string;
   channels: string;
   apps: string;
   created_at: number;
@@ -68,6 +72,11 @@ export interface RespondDims {
   browser: string;
   os: string;
   lang: string;
+}
+
+export interface AppSource {
+  app: string;
+  channel: string;
 }
 
 /** 后台创建问卷的已解析输入 */

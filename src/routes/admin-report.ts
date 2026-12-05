@@ -4,6 +4,8 @@ import { words } from '../lib/html';
 import { t, type Locale } from '../lib/i18n';
 import { esc, fmtDate, isMetricKey, nowSec } from '../lib/util';
 import { localPath } from '../lib/locale';
+import { EVENT_RETENTION_DAYS } from '../lib/cron';
+import { resultDimensions, resultFilterParams, untagged, usesArchivedPageviews, type ResultDimension, type ResultFilterChoices, type ResultFilters } from '../lib/result-filters';
 import { field, hidden, metrics, reportPath, select, tagChoices, tags, url, type Registry } from './admin-views';
 
 function bar(label: string, count: number, percent: number, depth = 0) {
@@ -23,22 +25,113 @@ export function questionResultsHtml(loc: Locale, report: ResultsPayload) {
   }).join('');
 }
 
-export function resultsHtml(loc: Locale, p: PollRow, report: ResultsPayload, days: DailyPoint[], views: number) {
+type ResultSelection = { filters: ResultFilters; choices: ResultFilterChoices; registry: Registry; trendDays: number };
+
+function resultFiltersHtml(loc: Locale, p: PollRow, { filters, choices, registry, trendDays }: ResultSelection) {
+  const l = words(loc);
+  const labels: Record<ResultDimension, string> = {
+    app: l('应用', 'App'), channel: l('渠道', 'Channel'), os: l('系统', 'Operating system'),
+    device: l('设备', 'Device'), browser: l('浏览器', 'Browser'),
+    language: l('答卷语言', 'Response language'), country: l('地区', 'Region'),
+  };
+  const advanced = resultDimensions.filter(key => key !== 'channel');
+  const appNames = new Map(tagChoices(registry.apps));
+  const channelNames = new Map(tagChoices(registry.channels));
+  const valueLabel = (key: ResultDimension, value: string) => {
+    if (value === untagged) return l('未标记', 'Not recorded');
+    const registered = key === 'app' ? appNames.get(value) : key === 'channel' ? channelNames.get(value) : undefined;
+    return registered ?? dimensionValue(value, key === 'language' ? 'lang' : key, loc);
+  };
+  const control = (key: ResultDimension) => {
+    const registered = key === 'app' ? appNames.keys() : key === 'channel' ? channelNames.keys() : [];
+    const current = filters.dimensions[key] ?? '';
+    const values = new Set([...choices[key], ...registered, current]);
+    values.delete('');
+    values.delete(untagged);
+    const options = [...values].map((value): [string, string] => [value, valueLabel(key, value)]);
+    options.sort((a, b) => a[1].localeCompare(b[1], loc));
+    return field(labels[key], select(key, [
+      ['', key === 'channel' ? l('全部渠道', 'All channels') : l('全部', 'All')],
+      ...options, [untagged, valueLabel(key, untagged)],
+    ], current));
+  };
+  const path = '/admin/p/' + encodeURIComponent(p.id);
+  const clearPath = reportPath(p.id, 'results') + '&days=' + trendDays;
+  const common = hidden('tab', 'results') + hidden('lang', loc) + hidden('days', String(trendDays));
+  const channel = filters.dimensions.channel ?? '';
+  const advancedParams = resultFilterParams(filters);
+  advancedParams.delete('channel');
+  const active = advanced.flatMap(key => {
+    const value = filters.dimensions[key];
+    return value ? [[labels[key], valueLabel(key, value)]] : [];
+  });
+  if (filters.from || filters.to) {
+    const dateLabel = filters.from && filters.to ? l('日期（UTC）', 'Dates (UTC)') :
+      filters.from ? l('开始日期（UTC）', 'Start date (UTC)') : l('结束日期（UTC）', 'End date (UTC)');
+    active.unshift([dateLabel, [filters.from, filters.to].filter(Boolean).join(' – ')]);
+  }
+  const more = l('更多筛选', 'More filters');
+  const appliedCount = active.length ? ' · ' + active.length : '';
+  const apply = l('应用筛选', 'Apply filters');
+  return `<section class="panel result-filter-bar" id="result-filters" aria-label="${l('筛选答卷', 'Filter responses')}">
+    <div class="result-filter-toolbar">
+      <form method="get" action="${esc(path)}" class="ws-filter-form result-channel-filter" data-auto-select>
+        ${common}${[...advancedParams].map(([key, value]) => hidden(key, value)).join('')}
+        ${control('channel')}<button type="submit" class="btn ws-apply">${apply}</button>
+      </form>
+      <button class="btn" type="button" data-open-result-filters aria-haspopup="dialog" aria-controls="result-filter-dialog" hidden>${more}${appliedCount}</button>
+      ${channel || active.length ? `<a class="text-btn" href="${url(clearPath, loc)}">${l('清除筛选', 'Clear filters')}</a>` : ''}
+    </div>
+    ${active.length ? `<ul class="result-filter-summary" aria-label="${l('已应用的更多筛选', 'Applied additional filters')}">
+      ${active.map(([key, value]) => `<li><span>${esc(key)}</span> ${esc(value)}</li>`).join('')}</ul>` : ''}
+    <details data-result-filter-fallback class="result-filter-fallback"><summary>${more}${appliedCount}</summary>
+      <form method="get" action="${esc(path)}" data-result-filter-form>
+        ${common}${hidden('channel', channel)}
+        <div class="result-filter-grid">
+          ${field(l('开始日期（UTC）', 'Start date (UTC)'), `<input type="date" name="from" value="${esc(filters.from)}">`)}
+          ${field(l('结束日期（UTC）', 'End date (UTC)'), `<input type="date" name="to" value="${esc(filters.to)}">`)}
+          ${advanced.map(control).join('')}
+        </div>
+        <div class="actions result-filter-actions">
+          <button type="button" class="btn" data-close-result-filters hidden>${l('取消', 'Cancel')}</button>
+          <button type="submit" class="btn primary">${apply}</button>
+        </div>
+      </form>
+    </details>
+    <dialog class="result-filter-dialog" id="result-filter-dialog" aria-labelledby="result-filter-title"><h2 id="result-filter-title">${more}</h2></dialog>
+  </section>`;
+}
+
+export function resultsHtml(loc: Locale, p: PollRow, report: ResultsPayload, days: DailyPoint[], views: number, selection: ResultSelection) {
   const l = words(loc), base = reportPath(p.id, 'results'), max = Math.max(1, ...days.flatMap(d => [d.responses, d.pageviews]));
   const responses = l('答卷', 'Responses'), visits = l('浏览', 'Views');
+  const { filters, trendDays } = selection;
+  const params = resultFilterParams(filters);
+  const filtered = params.size > 0;
+  const trendPath = (n: number) => base + '&days=' + n + (filtered ? '&' + params : '');
+  const exportPath = '/admin/polls/' + encodeURIComponent(p.id) + '/export';
+  const csv = new URLSearchParams(params);
+  csv.set('format', 'csv');
+  const browsingNote = usesArchivedPageviews(filters)
+    ? l('答卷来自成功提交，浏览量按站点的采样设置记录。', 'Responses count successful submissions. Views count visits recorded at the site’s sampling rate.')
+    : l('按应用、渠道或答卷语言筛选时，浏览量来自最近 ' + EVENT_RETENTION_DAYS + ' 天的采样明细。', 'When filtering by app, channel or response language, views come from the last ' + EVENT_RETENTION_DAYS + ' days of sampled events.');
   const date = (d: string) => fmtDate(Date.parse(d + 'T00:00:00Z') / 1000, loc, true);
   const rows = days.map(d => `<tr><th scope="row">${date(d.day)}</th><td>${d.responses}</td><td>${d.pageviews}</td></tr>`).join('');
-  return `${metrics([[l('累计答卷', 'Total responses'), report.total], [l('累计浏览', 'Total views'), views], [l('题目', 'Questions'), report.questions.length]], loc)}
+  return `${resultFiltersHtml(loc, p, selection)}
+    ${metrics([[filtered ? l('筛选答卷', 'Filtered responses') : l('累计答卷', 'Total responses'), report.total],
+      [filtered ? l('筛选浏览', 'Filtered views') : l('累计浏览', 'Total views'), views], [l('题目', 'Questions'), report.questions.length]], loc)}
     <section class="panel"><div class="section-head"><h2>${l('近期走势', 'Recent activity')}</h2>
-    <nav class="segments ws-segments" aria-label="${l('走势时间范围', 'Activity period')}">${[7, 14].map(n => `<a href="${url(base + '&days=' + n, loc)}"${days.length === n ? ' aria-current="true"' : ''}>${n} ${l('天', 'days')}</a>`).join('')}</nav></div>
-    <p class="hint">${l('答卷来自成功提交，浏览量按站点的采样设置记录。', 'Responses count successful submissions. Views count visits recorded at the site’s sampling rate.')}</p>
+    <nav class="segments ws-segments" aria-label="${l('走势时间范围', 'Activity period')}">${[7, 14].map(n => `<a href="${url(trendPath(n), loc)}"${trendDays === n ? ' aria-current="true"' : ''}>${n} ${l('天', 'days')}</a>`).join('')}</nav></div>
+    <p class="hint">${browsingNote}</p>
     <div class="legend"><span><i></i>${responses}</span><span><i></i>${visits}</span></div>
     <div class="trend" aria-hidden="true">${days.map(d => `<div title="${date(d.day)} · ${responses} ${d.responses} / ${visits} ${d.pageviews}"><i style="height:${d.responses / max * 100}%"></i><i style="height:${d.pageviews / max * 100}%"></i></div>`).join('')}</div>
     ${days.length ? `<div class="trend-axis"><span>${date(days[0].day)}</span><span>${date(days[days.length - 1].day)}</span></div>` : ''}
     <details><summary>${l('查看每日数值（UTC）', 'View daily values (UTC)')}</summary><table><thead><tr><th>${l('日期', 'Date')}</th><th>${responses}</th><th>${visits}</th></tr></thead><tbody>${rows}</tbody></table></details></section>
-    <div class="section-head"><h2>${l('逐题结果', 'Question results')}</h2><span class="hint">${l('全部时间', 'All time')}</span></div><p class="hint ws-denominator">${l('比例以该题实际作答人数为分母。多选题的比例合计可超过 100%。', 'Percentages use the number of people who answered each question. Multiple-choice totals can exceed 100%.')}</p>
-    ${questionResultsHtml(loc, report)}<section class="panel"><h2>${l('导出答卷', 'Export responses')}</h2><p class="hint">${l('JSON 包含题目结构和答卷。CSV 每行是一项答案，附题目 ID、选项 ID 和选项路径。', 'JSON includes the poll structure and responses. Each CSV row holds one answer with question ID, option ID and option path.')}</p>
-    <div class="actions"><a class="btn" href="${url('/admin/polls/' + p.id + '/export', loc)}">JSON ↓</a><a class="btn" href="${url('/admin/polls/' + p.id + '/export?format=csv', loc)}">CSV ↓</a></div></section>`;
+    <div class="section-head"><h2>${l('逐题结果', 'Question results')}</h2><span class="hint">${filtered ? l('当前筛选', 'Current filters') : l('全部时间', 'All time')}</span></div><p class="hint ws-denominator">${l('比例以该题实际作答人数为分母。多选题的比例合计可超过 100%。', 'Percentages use the number of people who answered each question. Multiple-choice totals can exceed 100%.')}</p>
+    ${filtered && !report.total ? `<p class="empty">${l('暂无符合筛选条件的答卷', 'No responses match these filters')}</p>` : questionResultsHtml(loc, report)}
+    <section class="panel"><h2>${l('导出答卷', 'Export responses')}</h2><p class="hint">${filtered ? l('导出当前筛选的答卷。', 'Exports use the current filters.') + ' ' : ''}${l('JSON 包含题目结构和答卷。CSV 每行是一项答案，附题目 ID、选项 ID 和选项路径。', 'JSON includes the poll structure and responses. Each CSV row holds one answer with question ID, option ID and option path.')}</p>
+    <div class="actions"><a class="btn" href="${url(exportPath + (filtered ? '?' + params : ''), loc)}">JSON ↓</a>
+    <a class="btn" href="${url(exportPath + '?' + csv, loc)}">CSV ↓</a></div></section>`;
 }
 
 function dimensionValue(raw: string, dimension: string, loc: Locale) {
@@ -67,13 +160,17 @@ function appSourcesHtml(loc: Locale, poll: PollRow, sources: AppSourceCount[], r
     const cells = identified
       ? `<th scope="row">${esc(appNames.get(app) ?? (app || '—'))}</th><td>${esc(channelNames.get(channel) ?? (channel || '—'))}</td>`
       : `<th scope="row" colspan="2">${l('来源未知', 'Unknown source')}</th>`;
-    return `<tr>${cells}<td>${identified ? pageviews : '—'}</td><td>${responses}</td></tr>`;
+    const filters = new URLSearchParams({ app: app || untagged, channel: channel || untagged });
+    const results = reportPath(poll.id, 'results') + '&' + filters;
+    return `<tr>${cells}<td>${identified ? pageviews : '—'}</td><td>${responses}</td><td>
+      <a href="${url(results, loc)}">${l('查看结果', 'View results')}</a></td></tr>`;
   }).join('');
   return `<section class="panel" id="app-sources"><div class="section-head"><h2>${l('App 渠道答卷', 'Responses by app channel')}</h2>
     ${configured ? '' : `<a class="text-btn" href="${settings}">${l('设置来源统计', 'Set up source tracking')} →</a>`}</div>
     <p class="hint">${l('按参与链接统计。浏览量为启用后仍在保留期内的采样记录，答卷计全部成功提交。历史或无法识别的答卷计入「来源未知」。', 'Counts use the participation link. Views are sampled events recorded since tracking was enabled and still in retention. Responses include all successful submissions. Older or unattributed responses count as Unknown source.')}</p>
     ${rows ? `<div class="table-frame scroll" tabindex="0" role="region" aria-label="${l('App 渠道答卷表', 'Responses by app channel table')}"><table><thead><tr><th scope="col">${l('应用', 'App')}</th><th scope="col">${l('渠道', 'Channel')}</th>
-    <th scope="col">${l('采样浏览', 'Sampled views')}</th><th scope="col">${l('答卷', 'Responses')}</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    <th scope="col">${l('采样浏览', 'Sampled views')}</th><th scope="col">${l('答卷', 'Responses')}</th>
+    <th scope="col">${l('逐题结果', 'Question results')}</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<p class="empty">${l('暂无渠道浏览或成功答卷', 'No identified views or successful responses yet')}</p>`}</section>`;
 }
 

@@ -6,6 +6,7 @@ import { Miniflare } from 'miniflare';
 import { unstable_splitSqlQuery } from 'wrangler';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { getAppSourceCounts, getCrossAnalysis, getDailySeries, getPoll, getPollPageviews, type ResultsPayload } from '../src/lib/db';
+import { readResultFilters, untagged } from '../src/lib/result-filters';
 import { api } from '../src/routes/api';
 import { isoWeekKey, utcDayStartSec } from '../src/lib/util';
 
@@ -382,12 +383,105 @@ it('counts successful responses by registered app entry and exports distinct bil
   const audience = await (await fetchPage('/admin/p/' + id + '?tab=audience&lang=en', asAdmin())).text();
   expect(audience).toContain('Google Play</td><td>1</td><td>0</td>');
   expect(audience).toContain('Unknown source</th><td>—</td><td>1</td>');
+  expect(audience).toContain('app=beecount&amp;channel=appstore');
+  expect(audience).toContain('app=%7Euntagged&amp;channel=%7Euntagged');
   // Attribution lives on the responses even after the sampled events expire.
   await db.prepare('DELETE FROM events WHERE poll_id=?').bind(id).run();
   expect(await getAppSourceCounts(db, id)).toEqual([
     { app: 'beecount', channel: 'appstore', responses: 1, pageviews: 0 },
     { app: '', channel: '', responses: 1, pageviews: 0 },
   ]);
+});
+
+it('applies combined workspace filters to question results, trends, browsing and both exports', async () => {
+  const id = await createAdminPoll({ extraKeys: 'app,channel', resultPolicy: 'always' });
+  const page = '/admin/p/' + id;
+  const exportPath = '/admin/polls/' + id + '/export';
+  const [single, multi, , note] = (await pollPage('/p/' + id)).questions;
+  const dayStart = utcDayStartSec(-3);
+  const day = new Date(dayStart * 1000).toISOString().slice(0, 10);
+  const appStore = { src: 'app', app: 'beecount', channel: 'appstore' };
+  const base = { lang: 'zh', dims: { os: 'iOS', device: 'mobile', browser: 'Safari' }, source: appStore };
+  async function respond(text: string, ts: number, metadata: Record<string, unknown> = {}, country = 'CN') {
+    const response = await post('/api/polls/' + id + '/respond', {
+      ...base, ...metadata,
+      answers: [
+        { questionId: single.id, optionIds: [single.options[0].id] },
+        { questionId: multi.id, optionIds: multi.options.slice(0, 2).map(option => option.id) },
+        { questionId: note.id, text },
+      ],
+    }, visitor(), { 'CF-IPCountry': country });
+    expect(response.status).toBe(200);
+    const { receipt } = await response.json() as { receipt: string };
+    await db.prepare('UPDATE responses SET created_at=? WHERE id=?').bind(ts, receipt).run();
+    return receipt;
+  }
+  const matched = await respond('Match-summary', dayStart);
+  await respond('Other-language', dayStart, { lang: 'en', dims: { os: 'iOS', device: 'tablet', browser: 'Safari' } }, 'US');
+  await respond('Next-day', dayStart + 86400);
+  await respond('Other-channel', dayStart, {
+    source: { ...appStore, channel: 'googleplay' }, dims: { os: 'Android', device: 'mobile', browser: 'Chrome' },
+  });
+  const legacy = await respond('No-channel', dayStart, { source: undefined });
+
+  for (const channel of ['appstore', 'googleplay']) {
+    await db.prepare(`INSERT INTO events (poll_id,type,ts,device,os,browser,lang,country,source_app,source_channel)
+      VALUES (?,'pageview',?,'mobile','iOS','Safari','zh','CN','beecount',?)`).bind(id, dayStart, channel).run();
+  }
+  await db.prepare(`INSERT INTO event_daily (poll_id,type,day,device,os,browser,country,pv,uv)
+    VALUES (?,'pageview',?,'mobile','iOS','Safari','CN',8,8)`).bind(id, day).run();
+
+  const query = new URLSearchParams({
+    app: 'beecount', channel: 'appstore', device: 'mobile', os: 'iOS',
+    browser: 'Safari', language: 'zh', country: 'CN', from: day, to: day,
+  });
+  const selection = readResultFilters(query)!;
+  expect(await getDailySeries(db, id, 7, selection)).toEqual([{ day, responses: 1, pageviews: 1 }]);
+  expect(await getPollPageviews(db, id, selection)).toBe(1);
+  const archivedSelection = readResultFilters(new URLSearchParams({ device: 'mobile', from: day, to: day }))!;
+  expect(await getPollPageviews(db, id, archivedSelection)).toBe(8);
+
+  const filtered = await fetchPage(page + '?tab=results&lang=en&' + query, asAdmin());
+  expect(filtered.status).toBe(200);
+  const html = await filtered.text();
+  expect(html).toContain('<span>Filtered responses</span><b>1</b>');
+  expect(html).toContain('<span>Filtered views</span><b>1</b>');
+  expect(html).toContain('Match-summary');
+  expect(html).not.toMatch(/Other-language|Next-day|Other-channel|No-channel/);
+  expect(html).toContain('Alpha</span><small>1 · 100%</small>');
+  expect(html).toContain('乙</span><small>1 · 100%</small>');
+  expect(html).toContain('channel=appstore');
+  expect(html).toContain('last 180 days of sampled events');
+  const quickFilters = html.match(/<form[^>]*result-channel-filter[^>]*>([\s\S]*?)<\/form>/)?.[1];
+  const moreFilters = html.match(/<form[^>]*data-result-filter-form[^>]*>([\s\S]*?)<\/form>/)?.[1];
+  expect(quickFilters).toContain('<select name="channel">');
+  expect(quickFilters).toContain('<input type="hidden" name="device" value="mobile">');
+  expect(moreFilters).toContain('<input type="hidden" name="channel" value="appstore">');
+  expect(moreFilters).toContain('<select name="device">');
+  expect(html).toContain('aria-haspopup="dialog" aria-controls="result-filter-dialog"');
+  expect(html).toContain('<li><span>Device</span> Phone</li>');
+
+  const json = await (await fetchPage(exportPath + '?' + query, asAdmin())).json() as {
+    responses: { id: string }[]; answers: { response_id: string }[];
+  };
+  expect(json.responses.map(row => row.id)).toEqual([matched]);
+  expect(json.answers).toHaveLength(4);
+  expect(json.answers.every(row => row.response_id === matched)).toBe(true);
+  const csv = await (await fetchPage(exportPath + '?format=csv&' + query, asAdmin())).text();
+  expect(csv).toContain('Match-summary');
+  expect(csv).toContain('source_app,source_channel');
+  expect(csv).not.toMatch(/Other-language|Next-day|Other-channel|No-channel/);
+  const noChannel = await (await fetchPage(exportPath + '?channel=' + encodeURIComponent(untagged), asAdmin()))
+    .json() as { responses: { id: string }[] };
+  expect(noChannel.responses.map(row => row.id)).toEqual([legacy]);
+  const noMatches = await (await fetchPage(page + '?lang=en&channel=ipa', asAdmin())).text();
+  expect(noMatches).toContain('No responses match these filters');
+
+  expect((await fetchPage(page + '?from=2026-02-31', asAdmin())).status).toBe(400);
+  expect((await fetchPage(exportPath + '?from=2026-03-02&to=2026-03-01', asAdmin())).status).toBe(400);
+  expect((await fetchPage(exportPath + '?' + query)).status).toBe(401);
+  const publicResult = await (await fetchPage('/api/polls/' + id + '/results?' + query)).json() as ResultsPayload;
+  expect(publicResult.total).toBe(5);
 });
 
 it('shows all registered deployment channels and distinguishes targeting, expiry and closure', async () => {

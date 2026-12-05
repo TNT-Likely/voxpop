@@ -6,6 +6,24 @@
     const form = event.target.closest('form[data-auto-select]');
     if (form && event.target.tagName === 'SELECT') form.requestSubmit();
   });
+
+  const filterDialog = document.getElementById('result-filter-dialog');
+  const filterFallback = document.querySelector('[data-result-filter-fallback]');
+  const openFilters = document.querySelector('[data-open-result-filters]');
+  const filterForm = filterFallback?.querySelector('[data-result-filter-form]');
+  const closeFilters = filterForm?.querySelector('[data-close-result-filters]');
+  if (typeof filterDialog?.showModal === 'function' && filterForm && openFilters && closeFilters) {
+    filterDialog.append(filterForm);
+    filterFallback.hidden = true;
+    openFilters.hidden = false;
+    closeFilters.hidden = false;
+    openFilters.addEventListener('click', () => {
+      filterForm.reset();
+      filterDialog.showModal();
+    });
+    closeFilters.addEventListener('click', () => filterDialog.close());
+  }
+
   const buttons = [...document.querySelectorAll('[data-snippet]')];
   const panels = [...document.querySelectorAll('[data-snippet-panel]')];
   function selectSnippet(kind) {

@@ -31,7 +31,7 @@ Sign in to `/admin` with `ADMIN_KEY`. Search polls by title and filter by status
 
 | Tab | What you can do |
 | --- | --- |
-| Results | Compare responses and pageviews over 7 or 14 days, inspect per-question totals and percentages, read written answers, and export JSON or CSV with full cascading option paths. |
+| Results | Combine filters for submission date, app, channel, OS, device, browser, response language and region. See the matching trends, question results and written answers, and export the matching responses to JSON or CSV. |
 | Audience | See device, language, browser, operating system and region breakdowns. Compare choices by device or language and review channel responses and allowed custom dimensions. |
 | Distribution | Copy participant links and embed code, download the QR poster, try wide and phone-sized embeds, and see why each App channel can or cannot discover the poll. |
 | Settings | Change visibility, closing date, accent, English title and targeting. Close, reopen or duplicate a poll. |
@@ -39,6 +39,7 @@ Sign in to `/admin` with `ADMIN_KEY`. Search polls by title and filter by status
 Signed-in administrators can view and export written answers. New self-service polls tell participants before they answer that the creator can also read written responses. Public results show the number of written answers. D1 saves the response, its answers and its submission event in a single transaction. Duplicate-response protection uses optional Turnstile verification, a visitor cookie and HMAC identity, a pre-insert check, and the unique constraint on `responses(poll_id, voter_hash)`.
 
 Analytics record anonymous visitor IDs, referring hosts and categorical dimensions. The identity calculation uses the IP address and User-Agent, while the analytics database stores their derived values. A daily UTC job aggregates views and submissions. Raw events are retained for 180 days and older daily totals continue to count toward historical views.
+Responses stay available for analysis and export after a poll closes. Views filtered by app, channel or response language use sampled events still in retention.
 
 ## Run locally
 

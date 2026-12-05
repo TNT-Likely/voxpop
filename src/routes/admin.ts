@@ -7,13 +7,14 @@ import { t, type Locale } from '../lib/i18n';
 import { localPath, localeOf } from '../lib/locale';
 import { parsePollInput } from '../lib/parse';
 import { runDailyRollup } from '../lib/cron';
+import { getResultFilterChoices, readResultFilters } from '../lib/result-filters';
 import {
   addRegistry, adminListPolls, buildResults, createPoll, dashboardStats, deletePoll, deleteRegistry,
   exportAppActivityCsv, exportPoll, exportPollCsv, getAppActivityReport, getAppSourceCounts, getBreakdown, getCrossAnalysis, getDailySeries, getOptionsByQuestionIds,
   getPoll, getPollPageviews, getQuestions, listRegistry, pick, setPollStatus, setPollVisibility,
 } from '../lib/db';
 import { curPath, editorPage } from './pages';
-import { appActivityHtml, dashboardHtml, dateValue, detailHtml, loginFormRaw, registryHtml, reportPath, settingsHtml, tags, type ReportTab } from './admin-views';
+import { appActivityHtml, dashboardHtml, dateValue, detailHtml, loginFormRaw, registryHtml, reportPath, settingsHtml, tags, url, type ReportTab } from './admin-views';
 import { audienceHtml, distributionHtml, resultsHtml } from './admin-report';
 
 type AdminEnv = { Bindings: Env };
@@ -279,7 +280,9 @@ admin.post('/admin/polls/:id/meta', async c => {
 
 admin.get('/admin/polls/:id/export', async c => {
   const id = c.req.param('id'), csv = c.req.query('format') === 'csv';
-  const data = csv ? await exportPollCsv(c.env.DB, id, localeOf(c)) : await exportPoll(c.env.DB, id);
+  const filters = readResultFilters(new URL(c.req.url).searchParams);
+  if (!filters) return c.json({ error: 'invalid_result_filters' }, 400);
+  const data = csv ? await exportPollCsv(c.env.DB, id, localeOf(c), 'workspace', filters) : await exportPoll(c.env.DB, id, filters);
   if (data == null) return c.json({ error: 'poll_not_found' }, 404);
   return c.body(typeof data === 'string' ? data : JSON.stringify(data, null, 2), 200, {
     'content-type': csv ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8',
@@ -294,11 +297,23 @@ admin.get('/admin/p/:id', async c => {
   const param = new URL(c.req.url).searchParams;
   const tab = (['audience', 'distribution', 'settings'].find(k => k === param.get('tab')) || 'results') as ReportTab;
   let content: string;
+  let status: 200 | 400 = 200;
   switch (tab) {
     case 'results': {
       const days = param.get('days') === '14' ? 14 : 7;
-      const [report, series, views] = await Promise.all([buildResults(db, p, true, loc), getDailySeries(db, p.id, days), getPollPageviews(db, p.id)]);
-      content = resultsHtml(loc, p, report, series, views);
+      const filters = readResultFilters(param);
+      if (!filters) {
+        const l = words(loc);
+        status = 400;
+        content = `<section class="panel"><p role="alert">${l('筛选条件无效，请检查日期和所选维度。', 'Check the dates and selected filter values.')}</p>
+          <a class="btn" href="${url(reportPath(p.id, 'results'), loc)}">${l('清除筛选', 'Clear filters')}</a></section>`;
+        break;
+      }
+      const [report, series, views, choices, reg] = await Promise.all([
+        buildResults(db, p, true, loc, undefined, filters), getDailySeries(db, p.id, days, filters),
+        getPollPageviews(db, p.id, filters), getResultFilterChoices(db, p.id), registry(db, loc),
+      ]);
+      content = resultsHtml(loc, p, report, series, views, { filters, choices, registry: reg, trendDays: days });
       break;
     }
     case 'audience': {
@@ -320,5 +335,5 @@ admin.get('/admin/p/:id', async c => {
     }
     case 'settings': content = settingsHtml(loc, p, await registry(db, loc)); break;
   }
-  return c.html(layout({ title: pick(loc, p.title, p.title_en) + ' · VoxPop', body: detailHtml(loc, p, tab, content, c.req.query('notice')), locale: loc, path: curPath(c), head: assets }));
+  return c.html(layout({ title: pick(loc, p.title, p.title_en) + ' · VoxPop', body: detailHtml(loc, p, tab, content, c.req.query('notice')), locale: loc, path: curPath(c), head: assets }), status);
 });

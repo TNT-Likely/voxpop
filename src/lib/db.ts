@@ -5,6 +5,7 @@ import {
   APP_ACTIVITY_BACKFILL_DAYS, genId, hmacHex, isMetricKey, isMetricValue, isoWeekKey, nowSec,
   recentIsoWeeks, recentUtcMonths, utcDayStartSec,
 } from './util';
+import { responseWhere, resultDateBounds, resultDimensionWhere, usesArchivedPageviews, type ResultFilters } from './result-filters';
 
 export async function getPoll(db: D1Database, id: string): Promise<PollRow | null> {
   const row = await db.prepare('SELECT * FROM polls WHERE id = ?').bind(id).first<PollRow>();
@@ -776,7 +777,8 @@ export async function getCrossAnalysis(db: D1Database, poll: PollRow, locale = '
 }
 
 /** CSV 导出：答卷长表（一行一答案），UTF-8 BOM 便于 Excel 直接打开 */
-export async function exportPollCsv(db: D1Database, pollId: string, locale = 'zh', scope: 'workspace' | 'creator' = 'workspace'): Promise<string | null> {
+export async function exportPollCsv(db: D1Database, pollId: string, locale = 'zh',
+  scope: 'workspace' | 'creator' = 'workspace', filters?: ResultFilters): Promise<string | null> {
   const poll = await getPoll(db, pollId);
   if (!poll) return null;
   const questions = await getQuestions(db, pollId);
@@ -799,12 +801,13 @@ export async function exportPollCsv(db: D1Database, pollId: string, locale = 'zh
     }
   }
   const qTitle = new Map(questions.map((q) => [q.id, pick(locale, q.title, q.title_en)]));
+  const selection = responseWhere(filters);
   const { results: rows } = await db.prepare(
     `SELECT r.id, r.created_at, r.lang, r.country, r.device, r.browser, r.os, r.source_app, r.source_channel,
             a.question_id, a.option_id, a.text_value
      FROM responses r LEFT JOIN answers a ON a.response_id=r.id
-     WHERE r.poll_id=? ORDER BY r.created_at, r.id, a.id`
-  ).bind(pollId).all<{id: string; created_at: number; lang: string; country: string; device: string;
+     WHERE r.poll_id=?${selection.clause} ORDER BY r.created_at, r.id, a.id`
+  ).bind(pollId, ...selection.values).all<{id: string; created_at: number; lang: string; country: string; device: string;
     browser: string; os: string; source_app: string; source_channel: string;
     question_id: string | null; option_id: string | null; text_value: string | null}>();
   const cell = (value: string) => {
@@ -902,12 +905,13 @@ export function pick(locale: string, zh: string, en: string): string {
   return locale === 'en' && en ? en : zh;
 }
 
-async function responseDimensions(db: D1Database, pollId: string) {
+async function responseDimensions(db: D1Database, pollId: string, filters?: ResultFilters) {
   const breakdown: Record<string, Record<string, number>> = { device: {}, browser: {}, os: {}, country: {}, lang: {} };
+  const selection = responseWhere(filters);
   const { results: dimRows } = await db.prepare(
     `SELECT device, browser, os, country, lang, COUNT(*) AS c
-     FROM responses WHERE poll_id = ? GROUP BY device, browser, os, country, lang`
-  ).bind(pollId).all();
+     FROM responses r WHERE r.poll_id = ?${selection.clause} GROUP BY device, browser, os, country, lang`
+  ).bind(pollId, ...selection.values).all();
   let total = 0;
   for (const row of (dimRows ?? []) as unknown as Record<string, string | number>[]) {
     total += Number(row.c);
@@ -935,21 +939,30 @@ export async function getBreakdown(db: D1Database, pollId: string) {
  * locale 用于按语言输出题干与选项文本。
  */
 export async function buildResults(db: D1Database, poll: PollRow, includeText: boolean, locale = 'zh',
-  definitions?: { questions: QuestionRow[]; optionsMap: Map<string, OptionRow[]> }): Promise<ResultsPayload> {
+  definitions?: { questions: QuestionRow[]; optionsMap: Map<string, OptionRow[]> }, filters?: ResultFilters): Promise<ResultsPayload> {
   const questions = definitions?.questions ?? await getQuestions(db, poll.id);
   const optionsMap = definitions?.optionsMap ?? await getOptionsByQuestionIds(db, questions.map((q) => q.id));
   const multiIds = questions.filter(q => q.type === 'multi').map(q => q.id);
   const marks = (ids: unknown[]) => ids.map(() => '?').join(',');
+  const selection = responseWhere(filters);
+  const filtered = selection.values.length > 0;
+  const answerTable = filtered ? 'matched_answers' : 'answers';
+  const matchingAnswers = filtered ? `WITH matched_answers AS (
+    SELECT a.question_id, a.option_id, a.response_id FROM responses r JOIN answers a ON a.response_id=r.id
+    WHERE r.poll_id=?${selection.clause}
+  )` : '';
+  const bindings = filtered ? [poll.id, ...selection.values] : [];
   // Every selected multi-choice option is a separate row. Count its respondents once.
   const multiTotals = multiIds.length ? `UNION ALL SELECT question_id, NULL, COUNT(DISTINCT response_id), 1
-    FROM answers WHERE question_id IN (${marks(multiIds)}) GROUP BY question_id` : '';
+    FROM ${answerTable} WHERE question_id IN (${marks(multiIds)}) GROUP BY question_id` : '';
   const [dimensions, groups] = await Promise.all([
-    responseDimensions(db, poll.id),
+    responseDimensions(db, poll.id, filters),
     db.prepare(
-      `SELECT question_id AS qid, option_id AS oid, COUNT(*) AS count, 0 AS multi_total
-       FROM answers WHERE question_id IN (${marks(questions)}) GROUP BY question_id, option_id
+      `${matchingAnswers}
+       SELECT question_id AS qid, option_id AS oid, COUNT(*) AS count, 0 AS multi_total
+       FROM ${answerTable} WHERE question_id IN (${marks(questions)}) GROUP BY question_id, option_id
        ${multiTotals}`
-    ).bind(...questions.map(q => q.id), ...multiIds).all<{qid: string; oid: string | null; count: number; multi_total: number}>(),
+    ).bind(...bindings, ...questions.map(q => q.id), ...multiIds).all<{qid: string; oid: string | null; count: number; multi_total: number}>(),
   ]);
   const { total, breakdown } = dimensions;
   const counts = new Map<string, number>();
@@ -970,9 +983,9 @@ export async function buildResults(db: D1Database, poll: PollRow, includeText: b
         const { results } = await db.prepare(
           `SELECT a.text_value AS text, a.created_at AS ts
            FROM answers a JOIN responses r ON r.id = a.response_id
-           WHERE a.question_id = ? AND a.text_value IS NOT NULL
+           WHERE a.question_id = ? AND a.text_value IS NOT NULL AND r.poll_id = ?${selection.clause}
            ORDER BY a.created_at DESC LIMIT 200`
-        ).bind(q.id).all<{text: string; ts: number}>();
+        ).bind(q.id, poll.id, ...selection.values).all<{text: string; ts: number}>();
         texts = results ?? [];
       }
       questionsOut.push({
@@ -1022,24 +1035,25 @@ export async function insertEvent(db: D1Database, e: {
   ).run();
 }
 
-/** 管理端导出：全量 JSON */
-export async function exportPoll(db: D1Database, pollId: string): Promise<unknown | null> {
+/** 管理端导出：问卷结构及所选答卷 */
+export async function exportPoll(db: D1Database, pollId: string, filters?: ResultFilters): Promise<unknown | null> {
   const poll = await getPoll(db, pollId);
   if (!poll) return null;
   const { owner_browser_hash, owner_link_nonce, ...publicMetadata } = poll;
   const questions = await getQuestions(db, pollId);
   const optionsMap = await getOptionsByQuestionIds(db, questions.map((q) => q.id));
-  const { results: responses } = await db.prepare(
-    'SELECT * FROM responses WHERE poll_id = ? ORDER BY created_at'
-  ).bind(pollId).all();
-  const { results: answers } = await db.prepare(
-    `SELECT a.* FROM answers a JOIN responses r ON r.id = a.response_id WHERE r.poll_id = ? ORDER BY a.id`
-  ).bind(pollId).all();
+  const selection = responseWhere(filters);
+  const [responses, answers] = await db.batch([
+    db.prepare(`SELECT r.* FROM responses r WHERE r.poll_id = ?${selection.clause} ORDER BY r.created_at`)
+      .bind(pollId, ...selection.values),
+    db.prepare(`SELECT a.* FROM answers a JOIN responses r ON r.id = a.response_id WHERE r.poll_id = ?${selection.clause} ORDER BY a.id`)
+      .bind(pollId, ...selection.values),
+  ]);
   return {
     poll: publicMetadata,
     questions: questions.map((q) => ({ ...q, options: optionsMap.get(q.id) ?? [] })),
-    responses,
-    answers,
+    responses: responses.results,
+    answers: answers.results,
     exportedAt: nowSec(),
   };
 }
@@ -1048,39 +1062,52 @@ export interface DailyPoint { day: string; responses: number; pageviews: number 
 
 // Cron finalizes complete UTC days together. After the most recent stored day,
 // include raw events as well, even when the daily job is several days behind.
-const pageviewDays = `WITH archived AS (
-  SELECT day AS d, SUM(pv) AS c FROM event_daily
-  WHERE poll_id=?1 AND type='pageview' AND day>=date(?2,'unixepoch') AND day<date('now') GROUP BY day
-), recent AS (
-  SELECT date(ts,'unixepoch') AS d, COUNT(*) AS c FROM events WHERE poll_id=?1 AND type='pageview'
-  AND ts>=MAX(?2,COALESCE((SELECT unixepoch(MAX(d),'+1 day') FROM archived),0)) GROUP BY d
-) SELECT d,c FROM archived UNION ALL SELECT d,c FROM recent`;
+function pageviewDays(filters?: ResultFilters) {
+  const selection = resultDimensionWhere(filters, '', 4);
+  const archived = usesArchivedPageviews(filters);
+  const floor = archived ? "MAX(?2,COALESCE((SELECT unixepoch(MAX(d),'+1 day') FROM archived),0))" : '?2';
+  const recent = `SELECT date(ts,'unixepoch') AS d, COUNT(*) AS c
+    FROM events WHERE poll_id=?1 AND type='pageview' AND ts>=${floor}
+    AND (?3 IS NULL OR ts<?3)${selection.clause} GROUP BY d`;
+  const sql = archived ? `WITH archived AS (
+    SELECT day AS d, SUM(pv) AS c FROM event_daily
+    WHERE poll_id=?1 AND type='pageview' AND day>=date(?2,'unixepoch') AND day<date('now')
+    AND (?3 IS NULL OR day<=date(?3-1,'unixepoch'))${selection.clause} GROUP BY day
+  ) SELECT d,c FROM archived UNION ALL ${recent}` : recent;
+  return { sql, values: selection.values };
+}
 /** 近 N 天每日答卷数与浏览量（UTC 日界，用于后台趋势图表） */
-export async function getDailySeries(db: D1Database, pollId: string, days = 14): Promise<DailyPoint[]> {
-  const startSec = utcDayStartSec(-(days - 1));
+export async function getDailySeries(db: D1Database, pollId: string, days = 14, filters?: ResultFilters): Promise<DailyPoint[]> {
+  const todayEnd = utcDayStartSec(1);
+  const bounds = resultDateBounds(filters);
+  const endSec = Math.min(todayEnd, bounds.end ?? todayEnd);
+  const startSec = Math.max(endSec - days * 86400, bounds.start ?? -Infinity);
+  if (startSec >= endSec) return [];
+  const selection = resultDimensionWhere(filters, 'r.');
+  const pv = pageviewDays(filters);
   const [respRows, pvRows] = await Promise.all([
     db.prepare(
-      `SELECT date(created_at, 'unixepoch') AS d, COUNT(*) AS c
-       FROM responses WHERE poll_id = ? AND created_at >= ? GROUP BY d`
-    ).bind(pollId, startSec).all(),
-    db.prepare(pageviewDays).bind(pollId, startSec).all(),
+      `SELECT date(r.created_at, 'unixepoch') AS d, COUNT(*) AS c
+       FROM responses r WHERE r.poll_id = ? AND r.created_at >= ? AND r.created_at < ?${selection.clause} GROUP BY d`
+    ).bind(pollId, startSec, endSec, ...selection.values).all<{ d: string; c: number }>(),
+    db.prepare(pv.sql).bind(pollId, startSec, endSec, ...pv.values).all<{ d: string; c: number }>(),
   ]);
-  const respMap = new Map<string, number>();
-  for (const r of (respRows.results ?? []) as unknown as { d: string; c: number }[]) respMap.set(r.d, r.c);
-  const pvMap = new Map<string, number>();
-  for (const r of (pvRows.results ?? []) as unknown as { d: string; c: number }[]) pvMap.set(r.d, r.c);
+  const respMap = new Map(respRows.results.map(r => [r.d, r.c]));
+  const pvMap = new Map(pvRows.results.map(r => [r.d, r.c]));
   const out: DailyPoint[] = [];
-  for (let i = 0; i < days; i++) {
-    const day = new Date((startSec + i * 86400) * 1000).toISOString().slice(0, 10);
+  for (let sec = startSec; sec < endSec; sec += 86400) {
+    const day = new Date(sec * 1000).toISOString().slice(0, 10);
     out.push({ day, responses: respMap.get(day) ?? 0, pageviews: pvMap.get(day) ?? 0 });
   }
   return out;
 }
 
 /** 某问卷的累计页面浏览量（events 明细；历史数据以 event_daily 为准） */
-export async function getPollPageviews(db: D1Database, pollId: string): Promise<number> {
+export async function getPollPageviews(db: D1Database, pollId: string, filters?: ResultFilters): Promise<number> {
+  const { start, end } = resultDateBounds(filters);
+  const pv = pageviewDays(filters);
   const row = await db.prepare(
-    'SELECT SUM(c) AS n FROM (' + pageviewDays + ')'
-  ).bind(pollId, 0).first<{ n: number }>();
+    'SELECT SUM(c) AS n FROM (' + pv.sql + ')'
+  ).bind(pollId, start ?? 0, end, ...pv.values).first<{ n: number }>();
   return row?.n ?? 0;
 }

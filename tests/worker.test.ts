@@ -571,6 +571,31 @@ it('orders targeted polls first and serves legacy discovery without recording ac
   expect(await readAppActivity()).toEqual(before);
 });
 
+it('allows transparent app embeds while preserving the form and standard pages', async () => {
+  const id = await createAdminPoll({ apps: 'beecount', channels: 'appstore' });
+  const embed = `/embed/${id}?preview=1&theme=dark`;
+  const paths = [
+    embed + '&chrome=app&background=transparent',
+    embed + '&chrome=app',
+    embed + '&background=transparent',
+    `/p/${id}?chrome=app&background=transparent`,
+  ];
+  const html = await Promise.all(paths.map(async path => {
+    const response = await fetchPage(path);
+    expect(response.status).toBe(200);
+    return response.text();
+  }));
+  expect(html[0]).toMatch(/<html[^>]*class="is-app is-transparent"/);
+  for (const page of html.slice(1)) {
+    expect(page).not.toMatch(/<html[^>]*is-transparent/);
+  }
+  const [transparent, opaque] = await Promise.all([
+    pollPage(paths[0]),
+    pollPage(paths[1]),
+  ]);
+  expect(transparent.questions).toEqual(opaque.questions);
+});
+
 it('returns the app poll feed without writing activity when metrics are disabled', async () => {
   const pollId = await createAdminPoll({ apps: 'beecount', channels: 'appstore' });
   const before = await readAppActivity();

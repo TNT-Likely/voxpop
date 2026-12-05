@@ -1704,6 +1704,16 @@ html.is-app {
 html.is-app[data-theme='dark'] {
   background: #181c20;
 }
+html.is-app.is-transparent,
+html.is-app.is-transparent body#app {
+  background: transparent;
+}
+html.is-app.is-transparent body#app :is(.heading, .meta, .progress-row, .ballot-draft) {
+  text-shadow: 0 1px 3px var(--bg), 0 0 5px var(--bg);
+}
+html.is-app.is-transparent body#app :is(.heading p, .meta, .meta .status, .progress-row, .ballot-draft .hint) {
+  color: color-mix(in srgb, var(--ink) 86%, var(--muted));
+}
 #app .primary-nav a {
   color: var(--muted);
 }

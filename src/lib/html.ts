@@ -9,6 +9,7 @@ export interface LayoutOpts {
   head?: string;
   embed?: boolean;
   appChrome?: boolean;
+  transparentBackground?: boolean;
   preview?: boolean;
   privatePage?: boolean;
   locale?: Locale;
@@ -50,7 +51,7 @@ export function layout(o: LayoutOpts): string {
     <nav class="primary-nav" aria-label="${l('主导航', 'Main navigation')}"><a href="${url('/')}"${active(pathname === '/' || pathname.startsWith('/p/'))}>${l('问卷广场', 'Explore')}</a><a href="${url('/my-polls')}"${active(pathname === '/my-polls' || pathname.startsWith('/manage/'))}>${l('我发起的', 'My polls')}</a><a href="${url('/admin')}"${active(pathname.startsWith('/admin'))}>${l('工作台', 'Workspace')}</a></nav>
     <div class="head-actions"><a href="${url('/new')}" class="create-link"${active(pathname === '/new')}><span aria-hidden="true">＋</span> ${t(loc, 'newPoll')}</a>${tools}</div></div></header>`;
   const footer = `<footer id="footer"><div class="rail foot-inner"><div class="foot-about"><a class="foot-brand" href="${url('/')}">${signal}<b>${l('众声 VoxPop', 'VoxPop')}</b></a><p>${l('仅做匿名汇总统计。', 'Anonymous aggregate statistics.')}</p></div><nav class="foot-links" aria-label="${l('帮助与项目', 'Help and project links')}"><a href="${url('/guide')}"${active(pathname === '/guide')}>${l('使用指南', 'Guide')}</a><a href="${url('/privacy')}"${active(pathname === '/privacy')}>${l('隐私说明', 'Privacy')}</a><a href="${github}/blob/main/${l('README.md#部署', 'README.en.md#deploy')}" target="_blank" rel="noopener">${l('部署指南', 'Setup guide')} ↗</a><a href="${github}" target="_blank" rel="noopener">GitHub ↗</a></nav></div></footer>`;
-  return `<!doctype html><html lang="${l('zh-CN', 'en')}"${o.appChrome ? ' class="is-app"' : ''}><head>
+  return `<!doctype html><html lang="${l('zh-CN', 'en')}"${o.appChrome ? ` class="is-app${o.transparentBackground ? ' is-transparent' : ''}"` : ''}><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light dark">
 <title>${esc(o.title)}</title>${o.description ? `<meta name="description" content="${esc(o.description)}">` : ''}
 ${o.og ? `<meta property="og:title" content="${esc(o.og.title)}"><meta property="og:description" content="${esc(o.og.description)}"><meta property="og:url" content="${esc(o.og.url)}"><meta property="og:type" content="website"><meta property="og:site_name" content="众声 VoxPop"><meta name="twitter:card" content="summary">` : ''}

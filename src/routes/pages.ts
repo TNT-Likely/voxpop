@@ -79,6 +79,7 @@ pages.get('/', async (c) => {
 async function pollPage(c: PageContext, view: 'poll' | 'results' | 'embed' | 'share') {
   const embed = view === 'embed',
     appChrome = embed && c.req.query('chrome') === 'app',
+    transparentBackground = appChrome && c.req.query('background') === 'transparent',
     preview = embed && c.req.query('preview') === '1';
   const loc = localeOf(c, !preview),
     l = words(loc),
@@ -87,7 +88,7 @@ async function pollPage(c: PageContext, view: 'poll' | 'results' | 'embed' | 'sh
   c.header('Cache-Control', 'private, no-store');
   if (!p || p.status === 'draft')
     return c.html(
-      layout({ title: '404 · VoxPop', body: notFoundBody(loc, embed), locale: loc, path, embed, preview }),
+      layout({ title: '404 · VoxPop', body: notFoundBody(loc, embed), locale: loc, path, embed, appChrome, transparentBackground, preview }),
       404
     );
   const title = pick(loc, p.title, p.title_en),
@@ -194,6 +195,7 @@ async function pollPage(c: PageContext, view: 'poll' | 'results' | 'embed' | 'sh
       accent,
       embed,
       appChrome,
+      transparentBackground,
       preview,
       width: 'reader',
       og: { title, description: desc, url: canonical },

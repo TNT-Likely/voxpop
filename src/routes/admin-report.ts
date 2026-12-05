@@ -34,36 +34,72 @@ function resultFiltersHtml(loc: Locale, p: PollRow, { filters, choices, registry
     device: l('设备', 'Device'), browser: l('浏览器', 'Browser'),
     language: l('答卷语言', 'Response language'), country: l('地区', 'Region'),
   };
-  const advanced = resultDimensions.filter(key => key !== 'app' && key !== 'channel');
+  const advanced = resultDimensions.filter(key => key !== 'channel');
+  const appNames = new Map(tagChoices(registry.apps));
+  const channelNames = new Map(tagChoices(registry.channels));
+  const valueLabel = (key: ResultDimension, value: string) => {
+    if (value === untagged) return l('未标记', 'Not recorded');
+    const registered = key === 'app' ? appNames.get(value) : key === 'channel' ? channelNames.get(value) : undefined;
+    return registered ?? dimensionValue(value, key === 'language' ? 'lang' : key, loc);
+  };
   const control = (key: ResultDimension) => {
-    const names = key === 'app' ? new Map(tagChoices(registry.apps)) :
-      key === 'channel' ? new Map(tagChoices(registry.channels)) : new Map<string, string>();
+    const registered = key === 'app' ? appNames.keys() : key === 'channel' ? channelNames.keys() : [];
     const current = filters.dimensions[key] ?? '';
-    const values = new Set([...choices[key], ...names.keys(), current]);
+    const values = new Set([...choices[key], ...registered, current]);
     values.delete('');
     values.delete(untagged);
-    const options = [...values].map((value): [string, string] =>
-      [value, names.get(value) ?? dimensionValue(value, key === 'language' ? 'lang' : key, loc)]);
+    const options = [...values].map((value): [string, string] => [value, valueLabel(key, value)]);
     options.sort((a, b) => a[1].localeCompare(b[1], loc));
     return field(labels[key], select(key, [
-      ['', l('全部', 'All')], ...options, [untagged, l('未标记', 'Not recorded')],
+      ['', key === 'channel' ? l('全部渠道', 'All channels') : l('全部', 'All')],
+      ...options, [untagged, valueLabel(key, untagged)],
     ], current));
   };
   const path = '/admin/p/' + encodeURIComponent(p.id);
   const clearPath = reportPath(p.id, 'results') + '&days=' + trendDays;
-  return `<section class="panel" id="result-filters"><h2>${l('筛选答卷', 'Filter responses')}</h2>
-    <form method="get" action="${esc(path)}">${hidden('tab', 'results')}${hidden('lang', loc)}${hidden('days', String(trendDays))}
-    <div class="result-filter-grid">
-      ${field(l('开始日期（UTC）', 'Start date (UTC)'), `<input type="date" name="from" value="${esc(filters.from)}">`)}
-      ${field(l('结束日期（UTC）', 'End date (UTC)'), `<input type="date" name="to" value="${esc(filters.to)}">`)}
-      ${control('app')}${control('channel')}
+  const common = hidden('tab', 'results') + hidden('lang', loc) + hidden('days', String(trendDays));
+  const channel = filters.dimensions.channel ?? '';
+  const advancedParams = resultFilterParams(filters);
+  advancedParams.delete('channel');
+  const active = advanced.flatMap(key => {
+    const value = filters.dimensions[key];
+    return value ? [[labels[key], valueLabel(key, value)]] : [];
+  });
+  if (filters.from || filters.to) {
+    const dateLabel = filters.from && filters.to ? l('日期（UTC）', 'Dates (UTC)') :
+      filters.from ? l('开始日期（UTC）', 'Start date (UTC)') : l('结束日期（UTC）', 'End date (UTC)');
+    active.unshift([dateLabel, [filters.from, filters.to].filter(Boolean).join(' – ')]);
+  }
+  const more = l('更多筛选', 'More filters');
+  const appliedCount = active.length ? ' · ' + active.length : '';
+  const apply = l('应用筛选', 'Apply filters');
+  return `<section class="panel result-filter-bar" id="result-filters" aria-label="${l('筛选答卷', 'Filter responses')}">
+    <div class="result-filter-toolbar">
+      <form method="get" action="${esc(path)}" class="ws-filter-form result-channel-filter" data-auto-select>
+        ${common}${[...advancedParams].map(([key, value]) => hidden(key, value)).join('')}
+        ${control('channel')}<button type="submit" class="btn ws-apply">${apply}</button>
+      </form>
+      <button class="btn" type="button" data-open-result-filters aria-haspopup="dialog" aria-controls="result-filter-dialog" hidden>${more}${appliedCount}</button>
+      ${channel || active.length ? `<a class="text-btn" href="${url(clearPath, loc)}">${l('清除筛选', 'Clear filters')}</a>` : ''}
     </div>
-    <details class="result-filter-more"${advanced.some(key => filters.dimensions[key]) ? ' open' : ''}><summary>${l('更多筛选', 'More filters')}</summary>
-      <div class="result-filter-grid">${advanced.map(control).join('')}</div>
+    ${active.length ? `<ul class="result-filter-summary" aria-label="${l('已应用的更多筛选', 'Applied additional filters')}">
+      ${active.map(([key, value]) => `<li><span>${esc(key)}</span> ${esc(value)}</li>`).join('')}</ul>` : ''}
+    <details data-result-filter-fallback class="result-filter-fallback"><summary>${more}${appliedCount}</summary>
+      <form method="get" action="${esc(path)}" data-result-filter-form>
+        ${common}${hidden('channel', channel)}
+        <div class="result-filter-grid">
+          ${field(l('开始日期（UTC）', 'Start date (UTC)'), `<input type="date" name="from" value="${esc(filters.from)}">`)}
+          ${field(l('结束日期（UTC）', 'End date (UTC)'), `<input type="date" name="to" value="${esc(filters.to)}">`)}
+          ${advanced.map(control).join('')}
+        </div>
+        <div class="actions result-filter-actions">
+          <button type="button" class="btn" data-close-result-filters hidden>${l('取消', 'Cancel')}</button>
+          <button type="submit" class="btn primary">${apply}</button>
+        </div>
+      </form>
     </details>
-    <div class="actions"><button type="submit" class="btn primary">${l('应用筛选', 'Apply filters')}</button>
-    <a class="btn" href="${url(clearPath, loc)}">${l('清除筛选', 'Clear filters')}</a></div>
-    </form></section>`;
+    <dialog class="result-filter-dialog" id="result-filter-dialog" aria-labelledby="result-filter-title"><h2 id="result-filter-title">${more}</h2></dialog>
+  </section>`;
 }
 
 export function resultsHtml(loc: Locale, p: PollRow, report: ResultsPayload, days: DailyPoint[], views: number, selection: ResultSelection) {

@@ -452,6 +452,14 @@ it('applies combined workspace filters to question results, trends, browsing and
   expect(html).toContain('乙</span><small>1 · 100%</small>');
   expect(html).toContain('channel=appstore');
   expect(html).toContain('last 180 days of sampled events');
+  const quickFilters = html.match(/<form[^>]*result-channel-filter[^>]*>([\s\S]*?)<\/form>/)?.[1];
+  const moreFilters = html.match(/<form[^>]*data-result-filter-form[^>]*>([\s\S]*?)<\/form>/)?.[1];
+  expect(quickFilters).toContain('<select name="channel">');
+  expect(quickFilters).toContain('<input type="hidden" name="device" value="mobile">');
+  expect(moreFilters).toContain('<input type="hidden" name="channel" value="appstore">');
+  expect(moreFilters).toContain('<select name="device">');
+  expect(html).toContain('aria-haspopup="dialog" aria-controls="result-filter-dialog"');
+  expect(html).toContain('<li><span>Device</span> Phone</li>');
 
   const json = await (await fetchPage(exportPath + '?' + query, asAdmin())).json() as {
     responses: { id: string }[]; answers: { response_id: string }[];

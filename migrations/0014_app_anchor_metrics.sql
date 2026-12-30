@@ -1,6 +1,7 @@
 -- Zero-fingerprint aggregate discovery request counters and store-anchor calibration config.
--- Replaces IP/UA hash deduplication (app_seen_daily) and client-side open counters with pure
--- per-channel aggregate request counts + optional store-reported active anchors (DAU/WAU/MAU).
+-- Works alongside the existing client-batch activity tables (app_metrics_daily / app_metrics_period)
+-- so VoxPop supports both client-counted anonymous batches and zero-counter channel-ratio estimation.
+-- Drops obsolete IP/UA hash table app_seen_daily.
 
 DROP TABLE IF EXISTS app_seen_daily;
 

@@ -1,5 +1,6 @@
 import { isoWeekKey } from './util';
 
+export type AppMetricsMode = 'ratio' | 'activity';
 export type AppFeedBucket = 'clean' | 'legacy';
 export type AppBucketFilter = 'clean' | 'all';
 export type CalibrationMode = 'none' | 'ios' | 'android' | 'dual';
@@ -26,6 +27,23 @@ export interface AppActivityAnchor {
   androidMau: number;
   note: string;
   updatedAt: number;
+}
+
+export interface PlatformShare {
+  totalHits: number;
+  iosHits: number;
+  androidHits: number;
+  otherHits: number;
+  /** 占总请求百分比（保留 1 位小数） */
+  iosPct: number | null;
+  androidPct: number | null;
+  otherPct: number | null;
+  /** Android / iOS 请求倍数（保留 2 位小数） */
+  androidToIosRatio: number | null;
+  /** 全渠道 / 主锚点渠道（默认 appstore）放大倍数（保留 2 位小数） */
+  totalToAnchorMultiplier: number | null;
+  anchorChannel: string;
+  anchorHits: number;
 }
 
 export interface PeriodCalibration {
@@ -59,13 +77,17 @@ export interface PeriodCalibration {
   missingAnchorHits: boolean;
 }
 
-export interface AppActivityDay {
+export interface AppRatioDay {
   day: string;
   iosHits: number;
   androidHits: number;
   otherHits: number;
   totalHits: number;
   legacyHits: number;
+  anchorHits: number;
+  iosPct: number | null;
+  androidPct: number | null;
+  totalToAnchorMultiplier: number | null;
   iosEstDau: number | null;
   androidEstDau: number | null;
   otherEstDau: number | null;
@@ -73,23 +95,30 @@ export interface AppActivityDay {
   isToday: boolean;
 }
 
-export interface AppActivityPeriodPoint {
+export interface AppRatioPeriodPoint {
   period: string;
   hits: number;
   iosHits: number;
   androidHits: number;
   otherHits: number;
+  anchorHits: number;
+  iosPct: number | null;
+  androidPct: number | null;
+  totalToAnchorMultiplier: number | null;
   estActive: number | null;
   iosEstActive: number | null;
   androidEstActive: number | null;
   isCurrent: boolean;
 }
 
-export interface AppActivityBreakdown {
+export interface AppRatioBreakdown {
   key: string;
   os?: string;
   hits: number;
+  /** 占当前范围总请求百分比（保留 1 位小数） */
   sharePct: number;
+  /** 相对主锚点渠道（默认 appstore）的请求倍数（保留 2 位小数） */
+  multiplierVsAnchor: number | null;
   estDau: number | null;
   estWau: number | null;
   estMau: number | null;
@@ -106,9 +135,13 @@ export interface AppActivityPollStat {
   responses: number;
 }
 
-export interface AppActivityReport {
+export interface AppRatioReport {
   bucket: AppBucketFilter;
-  days: AppActivityDay[];
+  anchorChannel: string;
+  windowShare: PlatformShare;
+  rolling7dShare: PlatformShare;
+  rolling30dShare: PlatformShare;
+  days: AppRatioDay[];
   todayDay: string;
   todayHits: number;
   yesterdayHits: number;
@@ -130,14 +163,18 @@ export interface AppActivityReport {
   prevEstDau: number | null;
   dauDeltaPct: number | null;
   stickinessPct: number | null;
-  weeklySeries: AppActivityPeriodPoint[];
-  monthlySeries: AppActivityPeriodPoint[];
-  osBreakdown: AppActivityBreakdown[];
-  channelBreakdown: AppActivityBreakdown[];
+  weeklySeries: AppRatioPeriodPoint[];
+  monthlySeries: AppRatioPeriodPoint[];
+  osBreakdown: AppRatioBreakdown[];
+  channelBreakdown: AppRatioBreakdown[];
   pollStats: AppActivityPollStat[];
+  hasClientActivityData: boolean;
 }
 
 const NON_APP_UA_RE = /\b(?:Mozilla\/5\.0|Chrome\/|Safari\/|Firefox\/|Edg\/|curl\/|wget\/|python-requests|go-http-client|headless|lighthouse|monitor|uptime|pingdom|checkly)\b|(?:bot|crawler|spider|slurp|facebookexternalhit|bingpreview)/i;
+
+const round1 = (v: number) => Math.round(v * 10) / 10;
+const round2 = (v: number) => Math.round(v * 100) / 100;
 
 /** 按渠道推断平台（不读取/不存储 User-Agent） */
 export function detectAppOs(channel: string): 'iOS' | 'Android' | 'Other' {
@@ -158,7 +195,7 @@ export function isAppFeedClient(headers: Headers): boolean {
   return true;
 }
 
-/** 区分新版纯净发现请求（4.3.0+，统一 3h 节流）与旧版携带本地活动参数的请求（4.1.x–4.2.x，30m 节流）。 */
+/** 区分新版纯净发现请求（无客户端活动参数）与携带客户端活动/旧版参数的请求。 */
 export function classifyAppFeedBucket(query: Record<string, string | undefined>): AppFeedBucket {
   if (
     query.activity_id ||
@@ -177,6 +214,39 @@ export function classifyAppFeedBucket(query: Record<string, string | undefined>)
 export function deltaPct(curr: number, prev: number): number | null {
   if (prev <= 0) return null;
   return Math.round(((curr - prev) / prev) * 100);
+}
+
+export function summarizePlatformShare(
+  rows: AppFeedDailyRow[],
+  startDay: string,
+  endDay: string,
+  anchorChannel: string,
+): PlatformShare {
+  let iosHits = 0;
+  let androidHits = 0;
+  let otherHits = 0;
+  let anchorHits = 0;
+  for (const r of rows) {
+    if (r.day < startDay || r.day > endDay || r.hits <= 0) continue;
+    if (r.os === 'iOS') iosHits += r.hits;
+    else if (r.os === 'Android') androidHits += r.hits;
+    else otherHits += r.hits;
+    if (r.channel === anchorChannel) anchorHits += r.hits;
+  }
+  const totalHits = iosHits + androidHits + otherHits;
+  return {
+    totalHits,
+    iosHits,
+    androidHits,
+    otherHits,
+    iosPct: totalHits > 0 ? round1((iosHits * 100) / totalHits) : null,
+    androidPct: totalHits > 0 ? round1((androidHits * 100) / totalHits) : null,
+    otherPct: totalHits > 0 ? round1((otherHits * 100) / totalHits) : null,
+    androidToIosRatio: iosHits > 0 ? round2(androidHits / iosHits) : null,
+    totalToAnchorMultiplier: anchorHits > 0 ? round2(totalHits / anchorHits) : null,
+    anchorChannel,
+    anchorHits,
+  };
 }
 
 interface ChannelTotals {
@@ -402,8 +472,8 @@ export function estimateChannelActive(
   return Math.round(periodHits / (isAndroidBucket ? effAnd : effIos));
 }
 
-/** 根据应用原始请求行构建完整的 /admin/apps 报表对象（纯函数，便于单测）。 */
-export function buildAppActivityReport(input: {
+/** 根据应用原始请求行构建完整的渠道比例与锚点估算报表对象（纯函数，便于单测）。 */
+export function buildAppRatioReport(input: {
   allRows: AppFeedDailyRow[];
   days: number;
   startSec: number;
@@ -422,13 +492,15 @@ export function buildAppActivityReport(input: {
   channelFilter: string;
   anchor: AppActivityAnchor | null;
   pollStats: AppActivityPollStat[];
-}): AppActivityReport {
+  hasClientActivityData?: boolean;
+}): AppRatioReport {
   const {
     allRows, days, startSec, startDay, prevStartDay, todayDay, yesterdayDay,
     rolling7Start, rolling30Start, wauAnchorStart, mauAnchorStart, weekKeys, monthKeys,
-    bucket, osFilter, channelFilter, anchor, pollStats,
+    bucket, osFilter, channelFilter, anchor, pollStats, hasClientActivityData = false,
   } = input;
 
+  const anchorChannel = anchor?.iosChannel || 'appstore';
   const matchesBucket = (r: AppFeedDailyRow) => bucket === 'all' || r.bucket === 'clean';
   const matchesScope = (r: AppFeedDailyRow) =>
     (!osFilter || r.os === osFilter) && (!channelFilter || (r.channel || 'unknown') === channelFilter);
@@ -436,6 +508,11 @@ export function buildAppActivityReport(input: {
   const activeAppRows = allRows.filter(matchesBucket);
   const scopedRows = activeAppRows.filter(matchesScope);
   const legacyWindowRows = allRows.filter(r => r.bucket === 'legacy' && r.day >= startDay && r.day <= todayDay && matchesScope(r));
+
+  // Platform & anchor multiplier summaries (computed on full app active rows so proportions remain meaningful even when filtered)
+  const windowShare = summarizePlatformShare(activeAppRows, startDay, todayDay, anchorChannel);
+  const rolling7dShare = summarizePlatformShare(activeAppRows, rolling7Start, todayDay, anchorChannel);
+  const rolling30dShare = summarizePlatformShare(activeAppRows, rolling30Start, todayDay, anchorChannel);
 
   // 1. Calibration computed on full app rows (unfiltered by os/channel so anchor hits remain intact)
   const dauCalibration = computePeriodCalibration({
@@ -473,7 +550,7 @@ export function buildAppActivityReport(input: {
   });
 
   // 2. Daily series in selected window
-  const byDay = new Map<string, AppActivityDay>();
+  const byDay = new Map<string, AppRatioDay>();
   for (let i = 0; i < days; i++) {
     const day = new Date((startSec + i * 86400) * 1000).toISOString().slice(0, 10);
     byDay.set(day, {
@@ -483,6 +560,10 @@ export function buildAppActivityReport(input: {
       otherHits: 0,
       totalHits: 0,
       legacyHits: 0,
+      anchorHits: 0,
+      iosPct: null,
+      androidPct: null,
+      totalToAnchorMultiplier: null,
       iosEstDau: null,
       androidEstDau: null,
       otherEstDau: null,
@@ -509,22 +590,35 @@ export function buildAppActivityReport(input: {
   let rolling30dHits = 0;
   const prevDaysHits = new Map<string, { ios: number; android: number; other: number; total: number }>();
 
-  const weekMap = new Map<string, AppActivityPeriodPoint>();
+  const weekMap = new Map<string, AppRatioPeriodPoint>();
   const thisWeekKey = weekKeys[weekKeys.length - 1];
   for (const wk of weekKeys) {
     weekMap.set(wk, {
-      period: wk, hits: 0, iosHits: 0, androidHits: 0, otherHits: 0,
+      period: wk, hits: 0, iosHits: 0, androidHits: 0, otherHits: 0, anchorHits: 0,
+      iosPct: null, androidPct: null, totalToAnchorMultiplier: null,
       estActive: null, iosEstActive: null, androidEstActive: null, isCurrent: wk === thisWeekKey,
     });
   }
 
-  const monthMap = new Map<string, AppActivityPeriodPoint>();
+  const monthMap = new Map<string, AppRatioPeriodPoint>();
   const thisMonthKey = monthKeys[monthKeys.length - 1];
   for (const mo of monthKeys) {
     monthMap.set(mo, {
-      period: mo, hits: 0, iosHits: 0, androidHits: 0, otherHits: 0,
+      period: mo, hits: 0, iosHits: 0, androidHits: 0, otherHits: 0, anchorHits: 0,
+      iosPct: null, androidPct: null, totalToAnchorMultiplier: null,
       estActive: null, iosEstActive: null, androidEstActive: null, isCurrent: mo === thisMonthKey,
     });
+  }
+
+  // Track unfiltered anchor hits per day/week/month so multiplier stays accurate even if filtered
+  for (const r of activeAppRows) {
+    if (r.channel !== anchorChannel) continue;
+    const p = byDay.get(r.day);
+    if (p) p.anchorHits += r.hits;
+    const wk = weekMap.get(isoWeekKey(r.day));
+    if (wk) wk.anchorHits += r.hits;
+    const mo = monthMap.get(r.day.slice(0, 7));
+    if (mo) mo.anchorHits += r.hits;
   }
 
   for (const r of scopedRows) {
@@ -595,11 +689,18 @@ export function buildAppActivityReport(input: {
     }
   }
 
-  // Apply daily/weekly/monthly calibration to series
+  // Apply percentages, multipliers & calibration to series
   const series = [...byDay.values()];
   let activeDays = 0;
   for (const p of series) {
-    if (p.totalHits > 0) activeDays++;
+    if (p.totalHits > 0) {
+      activeDays++;
+      p.iosPct = round1((p.iosHits * 100) / p.totalHits);
+      p.androidPct = round1((p.androidHits * 100) / p.totalHits);
+    }
+    if (p.anchorHits > 0) {
+      p.totalToAnchorMultiplier = round2(p.totalHits / p.anchorHits);
+    }
     const est = estimateFromHits(dauCalibration, { ios: p.iosHits, android: p.androidHits, other: p.otherHits });
     if (est) {
       p.estDau = est.total;
@@ -610,6 +711,11 @@ export function buildAppActivityReport(input: {
   }
 
   for (const wk of weekMap.values()) {
+    if (wk.hits > 0) {
+      wk.iosPct = round1((wk.iosHits * 100) / wk.hits);
+      wk.androidPct = round1((wk.androidHits * 100) / wk.hits);
+    }
+    if (wk.anchorHits > 0) wk.totalToAnchorMultiplier = round2(wk.hits / wk.anchorHits);
     const est = estimateFromHits(wauCalibration, { ios: wk.iosHits, android: wk.androidHits, other: wk.otherHits });
     if (est) {
       wk.estActive = est.total;
@@ -618,6 +724,11 @@ export function buildAppActivityReport(input: {
     }
   }
   for (const mo of monthMap.values()) {
+    if (mo.hits > 0) {
+      mo.iosPct = round1((mo.iosHits * 100) / mo.hits);
+      mo.androidPct = round1((mo.androidHits * 100) / mo.hits);
+    }
+    if (mo.anchorHits > 0) mo.totalToAnchorMultiplier = round2(mo.hits / mo.anchorHits);
     const est = estimateFromHits(mauCalibration, { ios: mo.iosHits, android: mo.androidHits, other: mo.otherHits });
     if (est) {
       mo.estActive = est.total;
@@ -650,19 +761,22 @@ export function buildAppActivityReport(input: {
     ? Math.min(100, Math.round((dauCalibration.scopedTotal / mauCalibration.scopedTotal) * 100))
     : null;
 
-  const osBreakdown: AppActivityBreakdown[] = [...byOs.entries()]
+  const windowAnchorHits = windowShare.anchorHits;
+
+  const osBreakdown: AppRatioBreakdown[] = [...byOs.entries()]
     .filter(([, v]) => v.hits > 0 || v.refWauHits > 0 || v.refMauHits > 0)
     .map(([key, v]) => ({
       key,
       hits: v.hits,
-      sharePct: totalHits > 0 ? Math.round((v.hits * 100) / totalHits) : 0,
+      sharePct: totalHits > 0 ? round1((v.hits * 100) / totalHits) : 0,
+      multiplierVsAnchor: windowAnchorHits > 0 ? round2(v.hits / windowAnchorHits) : null,
       estDau: estimateChannelActive(dauCalibration, '', key, v.refDauHits, 1),
       estWau: estimateChannelActive(wauCalibration, '', key, v.refWauHits, 7),
       estMau: estimateChannelActive(mauCalibration, '', key, v.refMauHits, 30),
     }))
     .sort((a, b) => b.hits - a.hits);
 
-  const channelBreakdown: AppActivityBreakdown[] = [...byChannel.entries()]
+  const channelBreakdown: AppRatioBreakdown[] = [...byChannel.entries()]
     .filter(([, v]) => v.hits > 0 || v.refWauHits > 0 || v.refMauHits > 0)
     .map(([key, v]) => {
       let isAnchor: 'ios' | 'android' | undefined;
@@ -677,7 +791,8 @@ export function buildAppActivityReport(input: {
         key,
         os: v.os,
         hits: v.hits,
-        sharePct: totalHits > 0 ? Math.round((v.hits * 100) / totalHits) : 0,
+        sharePct: totalHits > 0 ? round1((v.hits * 100) / totalHits) : 0,
+        multiplierVsAnchor: windowAnchorHits > 0 ? round2(v.hits / windowAnchorHits) : null,
         estDau: estimateChannelActive(dauCalibration, key, v.os, v.refDauHits, 1),
         estWau: estimateChannelActive(wauCalibration, key, v.os, v.refWauHits, 7),
         estMau: estimateChannelActive(mauCalibration, key, v.os, v.refMauHits, 30),
@@ -688,6 +803,10 @@ export function buildAppActivityReport(input: {
 
   return {
     bucket,
+    anchorChannel,
+    windowShare,
+    rolling7dShare,
+    rolling30dShare,
     days: series,
     todayDay,
     todayHits: today?.totalHits ?? 0,
@@ -715,5 +834,6 @@ export function buildAppActivityReport(input: {
     osBreakdown,
     channelBreakdown,
     pollStats,
+    hasClientActivityData,
   };
 }

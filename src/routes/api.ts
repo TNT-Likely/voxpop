@@ -1,10 +1,11 @@
 import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppSource, Env } from '../types';
-import { clampInt, creationId, hmacHex, isAppTag, isClosed, isMetricKey, isMetricValue, utcDayStartSec } from '../lib/util';
+import { APP_ACTIVITY_BACKFILL_DAYS, clampInt, creationId, hmacHex, isAppTag, isClosed, isIsoDay, isMetricKey, isMetricValue, utcDayStartSec } from '../lib/util';
 import {
   buildResults, countRecentByCreator, createPoll, getOptionsByQuestionIds, getPoll, getQuestions,
-  hasResponded, insertEvent, listForAppFeed, recordAppFeedRequest, respondToPoll,
+  hasResponded, insertEvent, listForAppFeed, recordAppActivity, recordAppFeedRequest, respondToPoll,
+  type AppActivityCounts,
 } from '../lib/db';
 import { classifyAppFeedBucket, detectAppOs, isAppFeedClient } from '../lib/app-metrics';
 import { ensureVid, voterHash } from '../lib/identity';
@@ -271,10 +272,32 @@ api.post('/api/public/polls', async (c) => {
   }
 });
 
-const LEGACY_ACTIVITY_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+function parseAppActivity(id: string | undefined, codes: string | undefined) {
+  if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) || !codes) {
+    return;
+  }
 
-// App 问卷发现接口：零指纹纯聚合按渠道统计请求量，不落库任何 IP/UA/设备标识。
-// 对仍携带旧版 activity_id 的 4.1.x–4.2.x 客户端直接回执清空其本地重试队列，且隔离到 legacy 桶避免污染新版 3h 渠道占比。
+  const maxDays = APP_ACTIVITY_BACKFILL_DAYS + 1;
+  if (codes.length > 19 * maxDays) return;
+  const tokens = codes.split(',');
+  if (tokens.length > maxDays) return;
+
+  const days: AppActivityCounts[] = [];
+  let previousDay = '';
+  for (const token of tokens) {
+    const match = /^(\d{4}-\d{2}-\d{2}):([1-9]\d?|100):([01])([01])([01])$/.exec(token);
+    if (!match) return;
+    const [, day, opens, newDay, newWeek, newMonth] = match;
+    if (day <= previousDay || !isIsoDay(day)) return;
+    days.push({ day, opens: Number(opens), newDay: Number(newDay), newWeek: Number(newWeek), newMonth: Number(newMonth) });
+    previousDay = day;
+  }
+  return { id, days };
+}
+
+// App 问卷发现接口：同时支持两种统计模式（不落库任何 IP/UA 哈希）：
+// 1. 客户端匿名批次模式（携带 activity_id + activity_days）：原子入库日/周/月活跃并回执 activityAck，同时记入 legacy 请求桶。
+// 2. 零指纹纯渠道请求占比模式（无活动参数）：仅按已注册应用与渠道累加 clean 请求次数，供后台查看平台/渠道占比与商店锚点反推。
 api.get('/api/app/polls', async (c) => {
   const app = (c.req.query('app') ?? '').trim().toLowerCase();
   const channel = (c.req.query('channel') ?? '').trim().toLowerCase();
@@ -284,22 +307,53 @@ api.get('/api/app/polls', async (c) => {
   const limit = clampInt(c.req.query('limit'), 1, 50, 10);
   const offset = clampInt(c.req.query('offset'), 0, 100000, 0);
   const rows = await listForAppFeed(c.env.DB, app, channel, limit, offset);
-  const rawActivityId = c.req.query('activity_id');
-  const activityAck = rawActivityId && LEGACY_ACTIVITY_ID_RE.test(rawActivityId) ? rawActivityId : undefined;
+  let activityAck: string | undefined;
 
-  if (c.env.APP_METRICS_ENABLED === 'true' && app && offset === 0 && isAppFeedClient(c.req.raw.headers)) {
-    try {
-      const allowed = !c.env.RL || (await c.env.RL.limit({
-        key: 'app-feed-hit:' + (c.req.header('CF-Connecting-IP') ?? 'unknown'),
-      })).success;
-      if (allowed) {
-        const day = new Date(utcDayStartSec(0) * 1000).toISOString().slice(0, 10);
-        const bucket = classifyAppFeedBucket(c.req.query());
-        await recordAppFeedRequest(c.env.DB, { day, app, channel, os: detectAppOs(channel), bucket });
+  if (c.env.APP_METRICS_ENABLED === 'true' && app && offset === 0) {
+    const query = c.req.query();
+    const hasActivityParams = Boolean(query.activity_id || query.activity_days);
+    const batch = hasActivityParams ? parseAppActivity(query.activity_id, query.activity_days) : undefined;
+    const isAppClient = isAppFeedClient(c.req.raw.headers);
+
+    if (batch || (!hasActivityParams && isAppClient)) {
+      let allowed = true;
+      if (c.env.RL) {
+        try {
+          allowed = (await c.env.RL.limit({
+            key: 'app-activity:' + (c.req.header('CF-Connecting-IP') ?? 'unknown'),
+          })).success;
+        } catch {
+          allowed = true;
+        }
       }
-    } catch {
-      // 问卷发现继续返回，不影响客户端正常拉取。
-      console.warn('VoxPop: app feed hit write failed');
+      if (allowed) {
+        const os = detectAppOs(channel);
+        const day = new Date(utcDayStartSec(0) * 1000).toISOString().slice(0, 10);
+        if (batch) {
+          try {
+            if (await recordAppActivity(c.env.DB, { ...batch, app, channel, os })) {
+              activityAck = batch.id;
+            }
+          } catch {
+            // 问卷发现继续返回，客户端下次重试同一批次。
+            console.warn('VoxPop: app activity write failed');
+          }
+          if (activityAck && isAppClient) {
+            try {
+              await recordAppFeedRequest(c.env.DB, { day, app, channel, os, bucket: 'legacy' });
+            } catch {
+              console.warn('VoxPop: app feed hit write failed');
+            }
+          }
+        } else if (!hasActivityParams && isAppClient) {
+          try {
+            const bucket = classifyAppFeedBucket(query);
+            await recordAppFeedRequest(c.env.DB, { day, app, channel, os, bucket });
+          } catch {
+            console.warn('VoxPop: app feed hit write failed');
+          }
+        }
+      }
     }
   }
   const locale = localeOf(c, false);

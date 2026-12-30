@@ -2,15 +2,15 @@ import type {
   AnswerInput, AppSource, Env, OptionRow, PollInput, PollRow, QuestionRow, RespondDims,
 } from '../types';
 import {
-  genId, isMetricKey, isMetricValue, nowSec,
+  APP_ACTIVITY_BACKFILL_DAYS, genId, hmacHex, isMetricKey, isMetricValue, isoWeekKey, nowSec,
   recentIsoWeeks, recentUtcMonths, utcDayStartSec,
 } from './util';
 import {
-  buildAppActivityReport, computePeriodCalibration, estimateFromHits,
-  type AppActivityAnchor, type AppActivityPollStat, type AppActivityReport,
-  type AppBucketFilter, type AppFeedBucket, type AppFeedDailyRow,
+  buildAppRatioReport, computePeriodCalibration, deltaPct, estimateFromHits,
+  type AppActivityAnchor, type AppActivityPollStat, type AppBucketFilter,
+  type AppFeedBucket, type AppFeedDailyRow, type AppMetricsMode, type AppRatioReport,
 } from './app-metrics';
-export type { AppActivityAnchor, AppActivityReport, AppBucketFilter, AppFeedBucket } from './app-metrics';
+export type { AppActivityAnchor, AppBucketFilter, AppFeedBucket, AppMetricsMode, AppRatioReport } from './app-metrics';
 import { responseWhere, resultDateBounds, resultDimensionWhere, usesArchivedPageviews, type ResultFilters } from './result-filters';
 
 export async function getPoll(db: D1Database, id: string): Promise<PollRow | null> {
@@ -225,6 +225,91 @@ export async function listForAppFeed(db: D1Database, app: string, channel: strin
   return (results ?? []) as unknown as AppFeedPoll[];
 }
 
+export interface AppActivityCounts {
+  day: string;
+  opens: number;
+  newDay: number;
+  newWeek: number;
+  newMonth: number;
+}
+
+interface AppActivityBatch {
+  id: string;
+  days: AppActivityCounts[];
+  app: string;
+  channel: string;
+  os: string;
+}
+
+/**
+ * 客户端匿名批次计数模式：确认回执与日/周/月汇总写入同一个 D1 事务。
+ * 相同批次重试时幂等返回已有确认，不重复累加。
+ */
+export async function recordAppActivity(db: D1Database, batch: AppActivityBatch): Promise<boolean> {
+  const { id, days, app, channel, os } = batch;
+  const todayStart = utcDayStartSec();
+  const today = new Date(todayStart * 1000).toISOString().slice(0, 10);
+  const cutoff = new Date((todayStart - APP_ACTIVITY_BACKFILL_DAYS * 86400) * 1000).toISOString().slice(0, 10);
+  const latestDay = days[days.length - 1].day;
+  if (latestDay > today || latestDay < cutoff) return false;
+
+  const registered = await db.prepare(
+    `SELECT 1 FROM registry WHERE kind = 'app' AND slug = ?
+     AND (? = '' OR EXISTS (SELECT 1 FROM registry WHERE kind = 'channel' AND slug = ?))`
+  ).bind(app, channel, channel).first();
+  if (!registered) return false;
+
+  const fingerprint = await hmacHex(id, JSON.stringify([app, channel, os, days]));
+  const statements = [
+    db.prepare('INSERT INTO app_activity_receipts (day, batch_id, fingerprint) VALUES (?, ?, ?)')
+      .bind(latestDay, id, fingerprint),
+  ];
+  const daily = db.prepare(
+    `INSERT INTO app_metrics_daily (day, app, channel, os, requests, est_dau, opens)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(day, app, channel, os)
+     DO UPDATE SET requests = requests + excluded.requests,
+                   est_dau = est_dau + excluded.est_dau, opens = opens + excluded.opens`
+  );
+  const period = db.prepare(
+    `INSERT INTO app_metrics_period (granularity, period, app, channel, os, active, opens, requests)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(granularity, period, app, channel, os)
+     DO UPDATE SET active = active + excluded.active, opens = opens + excluded.opens,
+                   requests = requests + excluded.requests`
+  );
+
+  // A retry can cross the daily cutoff. Keep period activity if a newer day in that period still qualifies.
+  const expiredWeeks = new Set<string>();
+  const expiredMonths = new Set<string>();
+  for (const item of days) {
+    const week = isoWeekKey(item.day);
+    const month = item.day.slice(0, 7);
+    if (item.day < cutoff) {
+      if (item.newWeek) expiredWeeks.add(week);
+      if (item.newMonth) expiredMonths.add(month);
+      continue;
+    }
+    const requests = Number(item.day === latestDay);
+    const weekActive = Number(expiredWeeks.delete(week) || item.newWeek);
+    const monthActive = Number(expiredMonths.delete(month) || item.newMonth);
+    statements.push(
+      daily.bind(item.day, app, channel, os, requests, item.newDay, item.opens),
+      period.bind('week', week, app, channel, os, weekActive, item.opens, requests),
+      period.bind('month', month, app, channel, os, monthActive, item.opens, requests),
+    );
+  }
+  try {
+    await db.batch(statements);
+    return true;
+  } catch (error) {
+    const saved = await db.prepare('SELECT fingerprint FROM app_activity_receipts WHERE day = ? AND batch_id = ?')
+      .bind(latestDay, id).first<string>('fingerprint');
+    if (saved === null) throw error;
+    return saved === fingerprint;
+  }
+}
+
 export interface AppFeedRequestEntry {
   day: string;
   app: string;
@@ -234,7 +319,7 @@ export interface AppFeedRequestEntry {
 }
 
 /**
- * 零指纹聚合计数：仅按 (day, app, channel, os, bucket) 累加一次发现请求次数。
+ * 零指纹聚合计数模式：仅按 (day, app, channel, os, bucket) 累加一次发现请求次数。
  * 单条 SQL 内通过 registry 校验已注册应用与渠道，不落库任何 IP、UA 或设备标识。
  */
 export async function recordAppFeedRequest(db: D1Database, entry: AppFeedRequestEntry): Promise<boolean> {
@@ -340,11 +425,11 @@ function normalizeDays(raw?: number): 7 | 14 | 30 | 90 {
   return 7;
 }
 
-/** 渠道纯请求占比与商店锚点活跃反推报告（DAU / WAU / MAU / 平台渠道分布 / 问卷转化） */
-export async function getAppActivityReport(
+/** 渠道纯请求占比与商店锚点活跃反推报告（比例优先 + DAU / WAU / MAU 估算 / 问卷转化） */
+export async function getAppRatioReport(
   db: D1Database,
   opts: AppActivityQuery = {}
-): Promise<AppActivityReport> {
+): Promise<AppRatioReport> {
   const days = normalizeDays(opts.days);
   const app = opts.app || '';
   const channel = opts.channel || '';
@@ -369,7 +454,7 @@ export async function getAppActivityReport(
   const monthFloorDay = `${monthKeys[0]}-01`;
   const earliestDay = [prevStartDay, mauAnchorStart, weekFloorDay, monthFloorDay].sort()[0];
 
-  const [rawResult, anchor, pollResult] = await Promise.all([
+  const [rawResult, anchor, pollResult, clientDataExists] = await Promise.all([
     db.prepare(
       `SELECT day, app, channel, os, bucket, hits
        FROM app_feed_requests_daily
@@ -386,6 +471,9 @@ export async function getAppActivityReport(
     ).bind(...(app ? [app] : [])).all<{
       id: string; title: string; title_en: string; status: string; channels: string; close_at: number | null; responses: number; pageviews: number;
     }>(),
+    db.prepare(
+      `SELECT 1 AS ok FROM app_metrics_daily WHERE day >= ?${app ? ' AND app = ?' : ''} LIMIT 1`
+    ).bind(...(app ? [startDay, app] : [startDay])).first<{ ok: number }>(),
   ]);
 
   const allRows: AppFeedDailyRow[] = (rawResult.results ?? []).map(r => ({
@@ -409,7 +497,7 @@ export async function getAppActivityReport(
       responses: Number(r.responses || 0),
     }));
 
-  return buildAppActivityReport({
+  return buildAppRatioReport({
     allRows,
     days,
     startSec,
@@ -428,11 +516,18 @@ export async function getAppActivityReport(
     channelFilter: channel,
     anchor,
     pollStats,
+    hasClientActivityData: Boolean(clientDataExists),
   });
 }
 
-/** 导出渠道每日请求量与锚点估算 CSV（含 BOM，Excel 直接打开不乱码） */
-export async function exportAppActivityCsv(
+function csvCell(v: string | number) {
+  const s = String(v ?? '');
+  const neutralized = /^[=+\-@]/.test(s) ? "'" + s : s;
+  return /[,"\r\n]/.test(neutralized) ? `"${neutralized.replace(/"/g, '""')}"` : neutralized;
+}
+
+/** 导出渠道每日请求量、占比与锚点估算 CSV（含 BOM，Excel 直接打开不乱码） */
+export async function exportAppRatioCsv(
   db: D1Database,
   opts: AppActivityQuery = {}
 ): Promise<string> {
@@ -475,6 +570,14 @@ export async function exportAppActivityCsv(
       })
     : null;
 
+  // Compute daily active-bucket total per (day, app) so each row includes its daily share %
+  const dayAppTotals = new Map<string, number>();
+  for (const r of rows) {
+    if (bucket !== 'all' && r.bucket === 'legacy') continue;
+    const k = `${r.day}|${r.app}`;
+    dayAppTotals.set(k, (dayAppTotals.get(k) ?? 0) + r.hits);
+  }
+
   const grouped = new Map<string, { day: string; app: string; os: string; channel: string; clean: number; legacy: number }>();
   for (const r of rows) {
     if (os && r.os !== os) continue;
@@ -486,17 +589,14 @@ export async function exportAppActivityCsv(
     grouped.set(key, item);
   }
 
-  const safe = (v: string | number) => {
-    const s = String(v ?? '');
-    const neutralized = /^[=+\-@]/.test(s) ? "'" + s : s;
-    return /[,"\r\n]/.test(neutralized) ? `"${neutralized.replace(/"/g, '""')}"` : neutralized;
-  };
   const header = opts.locale === 'en'
-    ? 'Date (UTC),App,Platform,Channel,Clean Requests,Legacy Requests,Estimated DAU'
-    : '日期(UTC),应用,平台,渠道,新版请求(3h),旧版隔离(30m),估算DAU';
+    ? 'Date (UTC),App,Platform,Channel,Clean Requests,Daily Share %,Legacy Requests,Estimated DAU'
+    : '日期(UTC),应用,平台,渠道,新版请求(3h),当日占比(%),旧版隔离(30m),估算DAU';
   const lines = [header];
   for (const r of grouped.values()) {
     const activeHits = bucket === 'all' ? r.clean + r.legacy : r.clean;
+    const dayTotal = dayAppTotals.get(`${r.day}|${r.app}`) ?? 0;
+    const share = dayTotal > 0 ? ((activeHits * 100) / dayTotal).toFixed(1) : '0.0';
     let est = '';
     if (cal && cal.mode !== 'none') {
       const isAnd = r.channel === cal.androidAnchorChannel || r.os === 'Android';
@@ -508,7 +608,355 @@ export async function exportAppActivityCsv(
       const out = estimateFromHits(cal, hitSplit);
       if (out) est = String(out.total);
     }
-    lines.push([r.day, r.app, r.os, r.channel, r.clean, r.legacy, est].map(safe).join(','));
+    lines.push([r.day, r.app, r.os, r.channel, r.clean, share, r.legacy, est].map(csvCell).join(','));
+  }
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+/* ---------- 客户端匿名计数模式（原有 4.1.x–4.2.x / 多应用方案 B 完整保留） ---------- */
+
+export interface ClientActivityDay {
+  day: string;
+  iosDau: number;
+  androidDau: number;
+  otherDau: number;
+  totalDau: number;
+  iosOpens: number;
+  androidOpens: number;
+  otherOpens: number;
+  opens: number;
+  requests: number;
+}
+export interface ClientActivityPeriodPoint {
+  period: string;
+  active: number;
+  opens: number;
+  requests: number;
+  iosActive: number;
+  androidActive: number;
+}
+export interface ClientActivityBreakdown {
+  key: string;
+  estDau: number;
+  opens: number;
+  requests: number;
+  avgOpensPerUser: number;
+  monthMau?: number;
+}
+export interface ClientActivityReport {
+  days: ClientActivityDay[];
+  todayDau: number;
+  yesterdayDau: number;
+  todayIosDau: number;
+  todayAndroidDau: number;
+  todayOpens: number;
+  yesterdayOpens: number;
+  todayRequests: number;
+  todayAvgOpens: number;
+  avgDau: number;
+  prevAvgDau: number;
+  dauDeltaPct: number | null;
+  totalOpens: number;
+  avgDailyOpens: number;
+  avgOpensPerUser: number;
+  opensDeltaPct: number | null;
+  totalRequests: number;
+  thisWeekKey: string;
+  thisWeekWau: number;
+  thisWeekOpens: number;
+  thisMonthKey: string;
+  thisMonthMau: number;
+  thisMonthOpens: number;
+  stickinessPct: number | null;
+  weeklySeries: ClientActivityPeriodPoint[];
+  monthlySeries: ClientActivityPeriodPoint[];
+  osBreakdown: ClientActivityBreakdown[];
+  channelBreakdown: ClientActivityBreakdown[];
+  pollStats: AppActivityPollStat[];
+  hasRatioData: boolean;
+}
+
+function buildMetricsFilter(opts: { app?: string; channel?: string; os?: string }) {
+  const clauses: string[] = [];
+  const binds: string[] = [];
+  if (opts.app) { clauses.push('app = ?'); binds.push(opts.app); }
+  if (opts.channel) { clauses.push('channel = ?'); binds.push(opts.channel); }
+  if (opts.os) { clauses.push('os = ?'); binds.push(opts.os); }
+  return { sql: clauses.length ? ' AND ' + clauses.join(' AND ') : '', binds };
+}
+
+/** 客户端匿名批次计数模式报告（日活 / 周活 / 月活 / 打开次数 / 平台渠道细分 / 问卷转化） */
+export async function getClientActivityReport(
+  db: D1Database,
+  opts: AppActivityQuery = {}
+): Promise<ClientActivityReport> {
+  const days = normalizeDays(opts.days);
+  const app = opts.app || '';
+  const channel = opts.channel || '';
+  const os = opts.os && ['iOS', 'Android', 'Other'].includes(opts.os) ? opts.os : '';
+  const locale = opts.locale || 'zh';
+
+  const startSec = utcDayStartSec(-(days - 1));
+  const prevStartSec = utcDayStartSec(-(days * 2 - 1));
+  const startDay = new Date(startSec * 1000).toISOString().slice(0, 10);
+  const prevStartDay = new Date(prevStartSec * 1000).toISOString().slice(0, 10);
+  const todayDay = new Date(utcDayStartSec(0) * 1000).toISOString().slice(0, 10);
+  const yesterdayDay = new Date(utcDayStartSec(-1) * 1000).toISOString().slice(0, 10);
+
+  const weekKeys = recentIsoWeeks(todayDay, 8);
+  const monthKeys = recentUtcMonths(todayDay, 6);
+  const thisWeekKey = weekKeys[weekKeys.length - 1];
+  const thisMonthKey = monthKeys[monthKeys.length - 1];
+
+  const flt = buildMetricsFilter({ app, channel, os });
+  const weekPlaceholders = weekKeys.map(() => '?').join(',');
+  const monthPlaceholders = monthKeys.map(() => '?').join(',');
+
+  const [
+    { results: metricRows },
+    { results: prevRows },
+    { results: weekRows },
+    { results: monthRows },
+    { results: pollRows },
+    ratioExists,
+  ] = await Promise.all([
+    db.prepare(
+      `SELECT day, channel, os, SUM(requests) AS requests, SUM(est_dau) AS est_dau, SUM(opens) AS opens
+       FROM app_metrics_daily
+       WHERE day >= ?${flt.sql}
+       GROUP BY day, channel, os`
+    ).bind(startDay, ...flt.binds).all<{ day: string; channel: string; os: string; requests: number; est_dau: number; opens: number }>(),
+    db.prepare(
+      `SELECT day, SUM(est_dau) AS est_dau, SUM(opens) AS opens
+       FROM app_metrics_daily
+       WHERE day >= ? AND day < ?${flt.sql}
+       GROUP BY day`
+    ).bind(prevStartDay, startDay, ...flt.binds).all<{ day: string; est_dau: number; opens: number }>(),
+    db.prepare(
+      `SELECT period, os, SUM(active) AS active, SUM(opens) AS opens, SUM(requests) AS requests
+       FROM app_metrics_period
+       WHERE granularity = 'week' AND period IN (${weekPlaceholders})${flt.sql}
+       GROUP BY period, os`
+    ).bind(...weekKeys, ...flt.binds).all<{ period: string; os: string; active: number; opens: number; requests: number }>(),
+    db.prepare(
+      `SELECT period, channel, os, SUM(active) AS active, SUM(opens) AS opens, SUM(requests) AS requests
+       FROM app_metrics_period
+       WHERE granularity = 'month' AND period IN (${monthPlaceholders})${flt.sql}
+       GROUP BY period, channel, os`
+    ).bind(...monthKeys, ...flt.binds).all<{ period: string; channel: string; os: string; active: number; opens: number; requests: number }>(),
+    db.prepare(
+      `SELECT p.id, p.title, p.title_en, p.status, p.channels, p.close_at,
+              (SELECT COUNT(*) FROM responses r WHERE r.poll_id = p.id ${app ? 'AND r.source_app = ?1' : "AND r.source_app != ''"}) AS responses,
+              (SELECT COUNT(*) FROM events e WHERE e.poll_id = p.id AND e.type = 'pageview' ${app ? 'AND e.source_app = ?1' : "AND e.source_app != ''"}) AS pageviews
+       FROM polls p
+       WHERE ${app ? "p.apps = '' OR instr(',' || p.apps || ',', ',' || ?1 || ',') > 0" : "p.apps != '' OR p.channels != ''"}
+       ORDER BY p.created_at DESC LIMIT 12`
+    ).bind(...(app ? [app] : [])).all<{
+      id: string; title: string; title_en: string; status: string; channels: string; close_at: number | null; responses: number; pageviews: number;
+    }>(),
+    db.prepare(
+      `SELECT 1 AS ok FROM app_feed_requests_daily WHERE day >= ? AND bucket = 'clean'${app ? ' AND app = ?' : ''} LIMIT 1`
+    ).bind(...(app ? [startDay, app] : [startDay])).first<{ ok: number }>(),
+  ]);
+
+  const byDay = new Map<string, ClientActivityDay>();
+  const byOs = new Map<string, { estDau: number; opens: number; requests: number }>();
+  const byChannel = new Map<string, { estDau: number; opens: number; requests: number }>();
+  for (let i = 0; i < days; i++) {
+    const day = new Date((startSec + i * 86400) * 1000).toISOString().slice(0, 10);
+    byDay.set(day, {
+      day, iosDau: 0, androidDau: 0, otherDau: 0, totalDau: 0,
+      iosOpens: 0, androidOpens: 0, otherOpens: 0, opens: 0, requests: 0,
+    });
+  }
+
+  let totalRequests = 0;
+  let totalOpens = 0;
+  let sumDau = 0;
+  for (const row of metricRows ?? []) {
+    const reqs = Number(row.requests || 0);
+    const dau = Number(row.est_dau || 0);
+    const opens = Number(row.opens || 0);
+    const point = byDay.get(row.day);
+    if (point) {
+      point.requests += reqs;
+      point.totalDau += dau;
+      point.opens += opens;
+      if (row.os === 'iOS') { point.iosDau += dau; point.iosOpens += opens; }
+      else if (row.os === 'Android') { point.androidDau += dau; point.androidOpens += opens; }
+      else { point.otherDau += dau; point.otherOpens += opens; }
+    }
+    totalRequests += reqs;
+    totalOpens += opens;
+    sumDau += dau;
+    const osKey = row.os || 'Other';
+    const osEntry = byOs.get(osKey) ?? { estDau: 0, opens: 0, requests: 0 };
+    osEntry.estDau += dau;
+    osEntry.opens += opens;
+    osEntry.requests += reqs;
+    byOs.set(osKey, osEntry);
+
+    const chKey = row.channel || 'unknown';
+    const chEntry = byChannel.get(chKey) ?? { estDau: 0, opens: 0, requests: 0 };
+    chEntry.estDau += dau;
+    chEntry.opens += opens;
+    chEntry.requests += reqs;
+    byChannel.set(chKey, chEntry);
+  }
+
+  const series = [...byDay.values()];
+  let activeDays = 0;
+  for (const p of series) if (p.totalDau > 0 || p.opens > 0 || p.requests > 0) activeDays++;
+  const avgDau = activeDays ? Math.round(sumDau / activeDays) : 0;
+  const avgDailyOpens = activeDays ? Math.round(totalOpens / activeDays) : 0;
+  const avgOpensPerUser = sumDau > 0 ? Math.round((totalOpens / sumDau) * 10) / 10 : 0;
+
+  let prevSumDau = 0;
+  let prevTotalOpens = 0;
+  let prevActiveDays = 0;
+  for (const row of prevRows ?? []) {
+    const d = Number(row.est_dau || 0);
+    const o = Number(row.opens || 0);
+    prevSumDau += d;
+    prevTotalOpens += o;
+    if (d > 0 || o > 0) prevActiveDays++;
+  }
+  const prevAvgDau = prevActiveDays ? Math.round(prevSumDau / prevActiveDays) : 0;
+
+  const today = byDay.get(todayDay) ?? {
+    day: todayDay, iosDau: 0, androidDau: 0, otherDau: 0, totalDau: 0,
+    iosOpens: 0, androidOpens: 0, otherOpens: 0, opens: 0, requests: 0,
+  };
+  const yesterday = byDay.get(yesterdayDay) ?? { totalDau: 0, opens: 0 };
+
+  const weeklyMap = new Map<string, ClientActivityPeriodPoint>();
+  for (const wk of weekKeys) weeklyMap.set(wk, { period: wk, active: 0, opens: 0, requests: 0, iosActive: 0, androidActive: 0 });
+  for (const r of weekRows ?? []) {
+    const p = weeklyMap.get(r.period);
+    if (!p) continue;
+    const act = Number(r.active || 0);
+    p.active += act;
+    p.opens += Number(r.opens || 0);
+    p.requests += Number(r.requests || 0);
+    if (r.os === 'iOS') p.iosActive += act;
+    else if (r.os === 'Android') p.androidActive += act;
+  }
+
+  const monthlyMap = new Map<string, ClientActivityPeriodPoint>();
+  const channelMonthMau = new Map<string, number>();
+  for (const mo of monthKeys) monthlyMap.set(mo, { period: mo, active: 0, opens: 0, requests: 0, iosActive: 0, androidActive: 0 });
+  for (const r of monthRows ?? []) {
+    const p = monthlyMap.get(r.period);
+    const act = Number(r.active || 0);
+    if (p) {
+      p.active += act;
+      p.opens += Number(r.opens || 0);
+      p.requests += Number(r.requests || 0);
+      if (r.os === 'iOS') p.iosActive += act;
+      else if (r.os === 'Android') p.androidActive += act;
+    }
+    if (r.period === thisMonthKey) {
+      const chKey = r.channel || 'unknown';
+      channelMonthMau.set(chKey, (channelMonthMau.get(chKey) ?? 0) + act);
+    }
+  }
+
+  const thisWeek = weeklyMap.get(thisWeekKey)!;
+  const thisMonth = monthlyMap.get(thisMonthKey)!;
+  const stickinessPct = thisMonth.active > 0 && avgDau > 0
+    ? Math.min(100, Math.round((avgDau / thisMonth.active) * 100))
+    : null;
+
+  const sortOs = (m: Map<string, { estDau: number; opens: number; requests: number }>): ClientActivityBreakdown[] =>
+    [...m.entries()].map(([key, v]) => ({
+      key,
+      ...v,
+      avgOpensPerUser: v.estDau > 0 ? Math.round((v.opens / v.estDau) * 10) / 10 : 0,
+    })).sort((a, b) => b.estDau - a.estDau || b.opens - a.opens);
+
+  const sortCh = (m: Map<string, { estDau: number; opens: number; requests: number }>): ClientActivityBreakdown[] =>
+    [...m.entries()].map(([key, v]) => ({
+      key,
+      ...v,
+      avgOpensPerUser: v.estDau > 0 ? Math.round((v.opens / v.estDau) * 10) / 10 : 0,
+      monthMau: channelMonthMau.get(key) ?? 0,
+    })).sort((a, b) => b.estDau - a.estDau || b.opens - a.opens);
+
+  const pollStats: AppActivityPollStat[] = (pollRows ?? [])
+    .filter(r => r.responses > 0 || r.pageviews > 0 || r.status === 'open')
+    .map(r => ({
+      id: r.id,
+      title: pick(locale, r.title, r.title_en),
+      status: r.status,
+      channels: r.channels || '',
+      close_at: r.close_at,
+      pageviews: Number(r.pageviews || 0),
+      responses: Number(r.responses || 0),
+    }));
+
+  return {
+    days: series,
+    todayDau: today.totalDau,
+    yesterdayDau: yesterday.totalDau,
+    todayIosDau: today.iosDau,
+    todayAndroidDau: today.androidDau,
+    todayOpens: today.opens,
+    yesterdayOpens: yesterday.opens,
+    todayRequests: today.requests,
+    todayAvgOpens: today.totalDau > 0 ? Math.round((today.opens / today.totalDau) * 10) / 10 : 0,
+    avgDau,
+    prevAvgDau,
+    dauDeltaPct: deltaPct(avgDau, prevAvgDau),
+    totalOpens,
+    avgDailyOpens,
+    avgOpensPerUser,
+    opensDeltaPct: deltaPct(totalOpens, prevTotalOpens),
+    totalRequests,
+    thisWeekKey,
+    thisWeekWau: thisWeek.active,
+    thisWeekOpens: thisWeek.opens,
+    thisMonthKey,
+    thisMonthMau: thisMonth.active,
+    thisMonthOpens: thisMonth.opens,
+    stickinessPct,
+    weeklySeries: [...weeklyMap.values()],
+    monthlySeries: [...monthlyMap.values()],
+    osBreakdown: sortOs(byOs),
+    channelBreakdown: sortCh(byChannel),
+    pollStats,
+    hasRatioData: Boolean(ratioExists),
+  };
+}
+
+/** 导出客户端匿名计数模式每日明细 CSV（含 BOM） */
+export async function exportClientActivityCsv(
+  db: D1Database,
+  opts: AppActivityQuery = {}
+): Promise<string> {
+  const days = normalizeDays(opts.days);
+  const startDay = new Date(utcDayStartSec(-(days - 1)) * 1000).toISOString().slice(0, 10);
+  const flt = buildMetricsFilter({
+    app: opts.app || '',
+    channel: opts.channel || '',
+    os: opts.os && ['iOS', 'Android', 'Other'].includes(opts.os) ? opts.os : '',
+  });
+  const { results } = await db.prepare(
+    `SELECT day, app, os, channel, est_dau, opens, requests
+     FROM app_metrics_daily
+     WHERE day >= ?${flt.sql}
+     ORDER BY day DESC, app, os, channel`
+  ).bind(startDay, ...flt.binds).all<{
+    day: string; app: string; os: string; channel: string; est_dau: number; opens: number; requests: number;
+  }>();
+  const header = opts.locale === 'en'
+    ? 'Date (UTC),App,Platform,Channel,DAU,Opens,Opens/DAU,Requests'
+    : '日期(UTC),应用,平台,渠道,日活(DAU),打开次数,人均打开,拉取次数';
+  const lines = [header];
+  for (const r of results ?? []) {
+    const dau = Number(r.est_dau || 0);
+    const opens = Number(r.opens || 0);
+    const avg = dau > 0 ? (opens / dau).toFixed(1) : '0';
+    lines.push([r.day, r.app, r.os, r.channel || 'unknown', dau, opens, avg, Number(r.requests || 0)].map(csvCell).join(','));
   }
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }

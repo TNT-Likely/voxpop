@@ -4,7 +4,7 @@ import { validateAnswers } from '../src/lib/validate';
 import { cleanDim, clampInt, fmtDate, isClosed, parseOptionLines } from '../src/lib/util';
 import { voterHash } from '../src/lib/identity';
 import {
-  buildAppActivityReport, classifyAppFeedBucket, computePeriodCalibration, detectAppOs, isAppFeedClient,
+  buildAppRatioReport, classifyAppFeedBucket, computePeriodCalibration, detectAppOs, isAppFeedClient,
   type AppActivityAnchor, type AppFeedDailyRow,
 } from '../src/lib/app-metrics';
 import type { Env, OptionRow, PollRow, QuestionRow } from '../src/types';
@@ -350,8 +350,8 @@ describe('app-metrics', () => {
     expect(cal.scopedAndroid).toBe(238);
   });
 
-  it('筛选单个平台/渠道时仍沿用全应用标定系数，且支持 WAU/MAU 与黏性计算', () => {
-    const report = buildAppActivityReport({
+  it('筛选单个平台/渠道时仍沿用全应用标定系数，并计算平台占比、相对主锚点倍数与 WAU/MAU', () => {
+    const report = buildAppRatioReport({
       allRows: sampleRows,
       days: 7,
       startSec: Date.parse('2026-12-24T00:00:00Z') / 1000,
@@ -371,6 +371,18 @@ describe('app-metrics', () => {
       anchor: makeAnchor({ iosWau: 93, iosMau: 155 }), // full WAU=300, MAU=500
       pollStats: [],
     });
+    // Full app clean hits in window: iOS 480 (appstore 440, ipa 40) + Android 820 (apk 660, gp 160) = 1300
+    expect(report.windowShare).toMatchObject({
+      totalHits: 1300,
+      iosHits: 480,
+      androidHits: 820,
+      iosPct: 36.9,
+      androidPct: 63.1,
+      androidToIosRatio: 1.71,
+      anchorChannel: 'appstore',
+      anchorHits: 440,
+      totalToAnchorMultiplier: 2.95,
+    });
     // Full app DAU = 300 (Android 190); full app MAU = 500 * (600/200) = 1500 (Android 500 * 380/200 = 950)
     expect(report.dauCalibration.scopedTotal).toBe(190);
     expect(report.wauCalibration.scopedTotal).toBe(570); // 300 * (380/200)
@@ -378,7 +390,19 @@ describe('app-metrics', () => {
     expect(report.stickinessPct).toBe(20); // 190 / 950
     expect(report.legacyHits).toBe(999);
     const apk = report.channelBreakdown.find(c => c.key === 'apk');
-    expect(apk).toMatchObject({ estDau: 150, estWau: 450, estMau: 750 });
+    expect(apk).toMatchObject({
+      sharePct: 80.5, // 660 / 820 within Android filter
+      multiplierVsAnchor: 1.5, // 660 / 440 relative to appstore anchor
+      estDau: 150,
+      estWau: 450,
+      estMau: 750,
+    });
+    const dec29 = report.days.find(d => d.day === '2026-12-29');
+    expect(dec29).toMatchObject({
+      androidHits: 380,
+      anchorHits: 220,
+      totalToAnchorMultiplier: 1.73,
+    });
   });
 
   it('支持仅 Android 锚点及锚点渠道暂无样本时的降级处理', () => {

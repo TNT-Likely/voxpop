@@ -9,9 +9,10 @@ import { parsePollInput } from '../lib/parse';
 import { runDailyRollup } from '../lib/cron';
 import { getResultFilterChoices, readResultFilters } from '../lib/result-filters';
 import {
-  addRegistry, adminListPolls, buildResults, createPoll, dashboardStats, deletePoll, deleteRegistry,
+  addRegistry, adminListPolls, buildResults, createPoll, dashboardStats, deleteAppActivityAnchor, deletePoll, deleteRegistry,
   exportAppActivityCsv, exportPoll, exportPollCsv, getAppActivityReport, getAppSourceCounts, getBreakdown, getCrossAnalysis, getDailySeries, getOptionsByQuestionIds,
-  getPoll, getPollPageviews, getQuestions, listRegistry, pick, setPollStatus, setPollVisibility,
+  getPoll, getPollPageviews, getQuestions, listRegistry, pick, saveAppActivityAnchor, setPollStatus, setPollVisibility,
+  type AppBucketFilter,
 } from '../lib/db';
 import { curPath, editorPage } from './pages';
 import { appActivityHtml, dashboardHtml, dateValue, detailHtml, loginFormRaw, registryHtml, reportPath, settingsHtml, tags, url, type ReportTab } from './admin-views';
@@ -154,7 +155,35 @@ function appActivityParams(q: Record<string, string | undefined>) {
   const channel = isAppTag(q.channel) ? q.channel : '';
   const os = q.os && ['iOS', 'Android', 'Other'].includes(q.os) ? q.os : '';
   const days = q.days === '90' ? 90 : q.days === '30' ? 30 : q.days === '14' ? 14 : 7;
-  return { app, channel, os, days };
+  const bucket: AppBucketFilter = q.bucket === 'all' ? 'all' : 'clean';
+  return { app, channel, os, days, bucket };
+}
+
+function appActivityReturnPath(params: ReturnType<typeof appActivityParams>) {
+  const p = new URLSearchParams();
+  if (params.app) p.set('app', params.app);
+  if (params.os) p.set('os', params.os);
+  if (params.channel) p.set('channel', params.channel);
+  if (params.days !== 7) p.set('days', String(params.days));
+  if (params.bucket === 'all') p.set('bucket', 'all');
+  const qs = p.toString();
+  return '/admin/apps' + (qs ? '?' + qs : '');
+}
+
+function parseAnchorCount(raw: unknown): number | null {
+  const s = String(raw ?? '').trim().replace(/,/g, '');
+  if (!s) return 0;
+  if (!/^\d{1,9}$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n >= 0 && n <= 100_000_000 ? n : null;
+}
+
+function parseOptInPct(raw: unknown): number | null {
+  const s = String(raw ?? '').trim();
+  if (!s) return 100;
+  if (!/^\d{1,3}(?:\.\d{1,2})?$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 && n <= 100 ? Math.round(n * 100) / 100 : null;
 }
 
 admin.get('/admin/apps', async c => {
@@ -164,18 +193,75 @@ admin.get('/admin/apps', async c => {
     registry(c.env.DB, loc),
   ]);
   return c.html(layout({
-    title: words(loc)('应用活度', 'App activity') + ' · VoxPop',
-    body: appActivityHtml(loc, report, reg, params),
+    title: words(loc)('应用活跃估算', 'App activity') + ' · VoxPop',
+    body: appActivityHtml(loc, report, reg, params, c.req.query('notice')),
     locale: loc,
     path: curPath(c),
     head: assets,
   }));
 });
 
+admin.post('/admin/apps/anchor', async c => {
+  const form = await c.req.parseBody();
+  const params = appActivityParams({
+    app: String(form.app ?? ''),
+    channel: String(form.filterChannel ?? ''),
+    os: String(form.filterOs ?? ''),
+    days: String(form.filterDays ?? ''),
+    bucket: String(form.filterBucket ?? ''),
+  });
+  const backPath = appActivityReturnPath(params);
+  if (!params.app) return redirect(c, backPath, 'invalid_anchor');
+
+  if (String(form.action ?? '') === 'clear') {
+    await deleteAppActivityAnchor(c.env.DB, params.app);
+    return redirect(c, backPath, 'anchor_cleared');
+  }
+
+  const iosChannel = String(form.iosChannel ?? 'appstore').trim().toLowerCase() || 'appstore';
+  const androidChannel = String(form.androidChannel ?? 'googleplay').trim().toLowerCase() || 'googleplay';
+  const iosOptInPct = parseOptInPct(form.iosOptInPct);
+  const iosDau = parseAnchorCount(form.iosDau);
+  const iosWau = parseAnchorCount(form.iosWau);
+  const iosMau = parseAnchorCount(form.iosMau);
+  const androidDau = parseAnchorCount(form.androidDau);
+  const androidWau = parseAnchorCount(form.androidWau);
+  const androidMau = parseAnchorCount(form.androidMau);
+  const note = String(form.note ?? '').trim().slice(0, 120);
+
+  if (
+    !isAppTag(iosChannel) || !isAppTag(androidChannel) || iosChannel === androidChannel ||
+    iosOptInPct === null || iosDau === null || iosWau === null || iosMau === null ||
+    androidDau === null || androidWau === null || androidMau === null
+  ) {
+    return redirect(c, backPath, 'invalid_anchor');
+  }
+
+  if (iosDau + iosWau + iosMau + androidDau + androidWau + androidMau === 0) {
+    await deleteAppActivityAnchor(c.env.DB, params.app);
+    return redirect(c, backPath, 'anchor_cleared');
+  }
+
+  const saved = await saveAppActivityAnchor(c.env.DB, {
+    app: params.app,
+    iosChannel,
+    androidChannel,
+    iosOptInPct,
+    iosDau,
+    iosWau,
+    iosMau,
+    androidDau,
+    androidWau,
+    androidMau,
+    note,
+  });
+  return redirect(c, backPath, saved ? 'anchor_saved' : 'invalid_anchor');
+});
+
 admin.get('/admin/apps/export', async c => {
   const loc = localeOf(c), params = appActivityParams(c.req.query());
   const csv = await exportAppActivityCsv(c.env.DB, { ...params, locale: loc });
-  const suffix = [params.app || 'all', params.os || '', params.channel || '', `${params.days}d`].filter(Boolean).join('-');
+  const suffix = [params.app || 'all', params.os || '', params.channel || '', params.bucket === 'all' ? 'all' : '', `${params.days}d`].filter(Boolean).join('-');
   return c.body(csv, 200, {
     'content-type': 'text/csv; charset=utf-8',
     'content-disposition': `attachment; filename="voxpop-app-activity-${suffix}.csv"`,

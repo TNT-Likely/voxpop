@@ -1,5 +1,5 @@
 import type { PollRow } from '../types';
-import type { adminListPolls, AppActivityReport, DashboardStats, PollFilters, RegistryEntry } from '../lib/db';
+import type { adminListPolls, AppActivityReport, AppBucketFilter, DashboardStats, PollFilters, RegistryEntry } from '../lib/db';
 import { pick } from '../lib/db';
 import { words } from '../lib/html';
 import { t, type Locale } from '../lib/i18n';
@@ -37,10 +37,13 @@ const messages: Record<string, [string, string]> = {
   invalid_tag: ['请填写有效的标识和显示名。标识支持小写字母、数字、下划线和连字符。', 'Enter a display name and a slug using lowercase letters, digits, underscores or hyphens.'],
   bad_deadline: ['请选择有效的未来截止日期，或清空日期以长期开放。', 'Choose a valid future closing date or clear the date to keep the poll open.'],
   invalid_settings: ['请检查标题、强调色及标签。每组最多 8 个，统计维度仅支持小写字母、数字和下划线。', 'Check the title, accent, and tags. Each group allows up to 8 entries. Analytics keys accept lowercase letters, digits and underscores.'],
+  anchor_saved: ['商店锚点已保存，已按最新渠道请求占比更新活跃估算。', 'Store anchors saved. Active estimates now reflect current channel request shares.'],
+  anchor_cleared: ['已清空该应用的商店锚点，当前仅展示渠道请求量与占比。', 'Store anchors cleared. Showing raw channel request shares only.'],
+  invalid_anchor: ['请检查锚点参数：应用需已注册、Opt-in 比例需在 0–100% 之间、活跃数需为非负整数且双锚点渠道不能相同。', 'Check anchor settings: select a registered app, use an opt-in percentage between 0 and 100, non-negative active counts, and distinct anchor channels.'],
 };
 export function notice(code: string | undefined, loc: Locale) {
   if (!code || !Object.hasOwn(messages, code)) return '';
-  const bad = ['tag_in_use', 'invalid_tag', 'bad_deadline', 'invalid_settings'].includes(code);
+  const bad = ['tag_in_use', 'invalid_tag', 'bad_deadline', 'invalid_settings', 'invalid_anchor'].includes(code);
   return `<p class="notice ws-notice${bad ? ' ws-error' : ''}" role="${bad ? 'alert' : 'status'}">${words(loc)(...messages[code])}</p>`;
 }
 
@@ -139,13 +142,15 @@ export function appActivityHtml(
   loc: Locale,
   report: AppActivityReport,
   reg: Registry,
-  filters: { app: string; channel: string; os: string; days: number }
+  filters: { app: string; channel: string; os: string; days: number; bucket: AppBucketFilter },
+  message?: string
 ) {
   const l = words(loc);
-  const { app: selectedApp, channel: selectedChannel, os: selectedOs, days } = filters;
+  const { app: selectedApp, channel: selectedChannel, os: selectedOs, days, bucket } = filters;
   const appNames = new Map(reg.apps.map(x => [x.slug, x.name]));
   const channelNames = new Map(reg.channels.map(x => [x.slug, x.name]));
-  const fmtAvg = (v: number) => (v > 0 ? v.toFixed(1) : '0');
+  const fmtLambda = (v: number | null) => (v !== null ? v.toFixed(2) + 'x' : '—');
+  const fmtNum = (v: number | null) => (v !== null ? v.toLocaleString(loc) : '—');
   const fmtDelta = (pct: number | null) => {
     if (pct === null) return '';
     const cls = pct > 0 ? 'delta-up' : pct < 0 ? 'delta-down' : 'delta-flat';
@@ -155,32 +160,6 @@ export function appActivityHtml(
   const bar = (label: string, primary: number, percent: number, secondary?: string) =>
     `<div class="result-row"><div><span>${esc(label)}</span><small>${primary.toLocaleString(loc)} · ${percent}%${secondary ? ' · ' + esc(secondary) : ''}</small></div><div class="track"><i style="width:${Math.min(percent, 100)}%"></i></div></div>`;
 
-  const osTotal = report.osBreakdown.reduce((sum, x) => sum + x.estDau, 0);
-  const iosEntry = report.osBreakdown.find(x => x.key === 'iOS');
-  const androidEntry = report.osBreakdown.find(x => x.key === 'Android');
-  const iosDauSum = iosEntry?.estDau ?? 0;
-  const androidDauSum = androidEntry?.estDau ?? 0;
-  const mobileDauTotal = iosDauSum + androidDauSum;
-  const ratioText = mobileDauTotal
-    ? `${Math.round(iosDauSum * 100 / mobileDauTotal)} : ${Math.round(androidDauSum * 100 / mobileDauTotal)}`
-    : '—';
-  const iosOpensSum = iosEntry?.opens ?? 0;
-  const androidOpensSum = androidEntry?.opens ?? 0;
-  const mobileOpensTotal = iosOpensSum + androidOpensSum;
-  const opensRatioSub = mobileOpensTotal
-    ? l(
-        `打开比 ${Math.round(iosOpensSum * 100 / mobileOpensTotal)} : ${Math.round(androidOpensSum * 100 / mobileOpensTotal)}`,
-        `Opens ${Math.round(iosOpensSum * 100 / mobileOpensTotal)} : ${Math.round(androidOpensSum * 100 / mobileOpensTotal)}`
-      )
-    : l('暂无平台样本', 'No platform data yet');
-
-  const chTotal = report.channelBreakdown.reduce((sum, x) => sum + x.estDau, 0);
-  const maxDayDau = Math.max(1, ...report.days.map(d => d.totalDau));
-  const maxDayOpens = Math.max(1, ...report.days.map(d => d.opens));
-  const maxMonthActive = Math.max(1, ...report.monthlySeries.map(m => m.active));
-  const maxWeekActive = Math.max(1, ...report.weeklySeries.map(w => w.active));
-  const date = (d: string) => fmtDate(Date.parse(d + 'T00:00:00Z') / 1000, loc, true);
-
   const buildPath = (basePath: string, override: Partial<typeof filters> = {}) => {
     const next = { ...filters, ...override };
     const p = new URLSearchParams();
@@ -188,44 +167,264 @@ export function appActivityHtml(
     if (next.os) p.set('os', next.os);
     if (next.channel) p.set('channel', next.channel);
     if (next.days !== 7) p.set('days', String(next.days));
+    if (next.bucket === 'all') p.set('bucket', 'all');
     const q = p.toString();
     return url(basePath + (q ? '?' + q : ''), loc);
   };
   const osLabel = (k: string) => k === 'Other' ? l('其他', 'Other') : k;
   const chLabel = (k: string) => k === 'unknown' ? l('未标渠道', 'No channel') : (channelNames.get(k) ?? k);
+  const date = (d: string) => fmtDate(Date.parse(d + 'T00:00:00Z') / 1000, loc, true);
+
+  const dauCal = report.dauCalibration;
+  const wauCal = report.wauCalibration;
+  const mauCal = report.mauCalibration;
+  const hasDauCal = dauCal.mode !== 'none';
+  const hasWauCal = wauCal.mode !== 'none';
+  const hasMauCal = mauCal.mode !== 'none';
+  const hasAnyAnchor = Boolean(
+    report.anchor && (
+      report.anchor.iosDau || report.anchor.iosWau || report.anchor.iosMau ||
+      report.anchor.androidDau || report.anchor.androidWau || report.anchor.androidMau
+    )
+  );
+
+  // Platform ratio: prefer calibrated DAU ratio when dual-anchor calibrated, otherwise pure clean request ratio
+  const iosEntry = report.osBreakdown.find(x => x.key === 'iOS');
+  const androidEntry = report.osBreakdown.find(x => x.key === 'Android');
+  const iosHitsSum = iosEntry?.hits ?? 0;
+  const androidHitsSum = androidEntry?.hits ?? 0;
+  const mobileHitsTotal = iosHitsSum + androidHitsSum;
+  const reqRatioText = mobileHitsTotal
+    ? `${Math.round(iosHitsSum * 100 / mobileHitsTotal)} : ${Math.round(androidHitsSum * 100 / mobileHitsTotal)}`
+    : '—';
+  const calMobileDau = (dauCal.scopedIos ?? 0) + (dauCal.scopedAndroid ?? 0);
+  const activeRatioText = hasDauCal && calMobileDau > 0
+    ? `${Math.round((dauCal.scopedIos ?? 0) * 100 / calMobileDau)} : ${Math.round((dauCal.scopedAndroid ?? 0) * 100 / calMobileDau)}`
+    : reqRatioText;
 
   const scopeParts = [
     selectedApp ? (appNames.get(selectedApp) ?? selectedApp) : l('全部应用', 'All apps'),
     selectedOs ? osLabel(selectedOs) : '',
     selectedChannel ? chLabel(selectedChannel) : '',
+    bucket === 'all' ? l('全部请求（含旧版）', 'All requests (incl. legacy)') : l('仅新版 3h 请求', 'Clean 3h requests'),
     `${days} ${l('天', 'days')}`,
   ].filter(Boolean);
 
+  const legacyPct = (report.totalHits + report.legacyHits) > 0
+    ? Math.round((report.legacyHits * 100) / (report.totalHits + report.legacyHits))
+    : 0;
+  const bucketNotice = bucket === 'all' && report.legacyHits > 0
+    ? `<p class="notice ws-notice">${l(
+        `当前视图合并了 ${report.legacyHits.toLocaleString(loc)} 次旧版（30 分钟节流）请求，不同渠道版本升级速度差异会放大旧版渠道占比；建议切回「仅新版 3h」以保持同口径反推。`,
+        `Including ${report.legacyHits.toLocaleString(loc)} legacy (30m throttle) hits may bias channel ratios when platforms upgrade at different speeds. Switch back to Clean 3h for matched-rate estimation.`
+      )}</p>`
+    : '';
+
+  // KPI cards
+  const dauRangeSub = dauCal.range
+    ? l(`参考区间 ${dauCal.range[0].toLocaleString(loc)}～${dauCal.range[1].toLocaleString(loc)}`, `Band ${dauCal.range[0].toLocaleString(loc)}–${dauCal.range[1].toLocaleString(loc)}`)
+    : dauCal.mode === 'ios' && report.anchor && report.anchor.iosOptInPct < 100
+      ? l(`iOS Opt-in ${report.anchor.iosOptInPct}% → 全量 ${fmtNum(dauCal.fullIosAnchor)}`, `Opt-in ${report.anchor.iosOptInPct}% → full ${fmtNum(dauCal.fullIosAnchor)}`)
+      : '';
+  const dauSub = hasDauCal
+    ? [
+        `iOS ${fmtNum(dauCal.scopedIos)} / Android ${fmtNum(dauCal.scopedAndroid)}`,
+        dauRangeSub,
+      ].filter(Boolean).join(' · ')
+    : dauCal.missingAnchorHits
+      ? l(`等待锚点渠道（${chLabel(dauCal.iosAnchorChannel)}）产生请求样本`, `Waiting for hits on anchor channel (${chLabel(dauCal.iosAnchorChannel)})`)
+      : selectedApp
+        ? l('在下方录入商店 DAU 锚点后自动反推', 'Enter a store DAU anchor below to estimate')
+        : l('请先选择单个应用以启用锚点估算', 'Select a single app to enable anchor estimates');
+
+  const wauSub = hasWauCal
+    ? [
+        `iOS ${fmtNum(wauCal.scopedIos)} / Android ${fmtNum(wauCal.scopedAndroid)}`,
+        wauCal.range ? l(`区间 ${wauCal.range[0].toLocaleString(loc)}～${wauCal.range[1].toLocaleString(loc)}`, `Band ${wauCal.range[0].toLocaleString(loc)}–${wauCal.range[1].toLocaleString(loc)}`) : l(`近 7 天请求 ${report.rolling7dHits.toLocaleString(loc)}`, `7d hits ${report.rolling7dHits.toLocaleString(loc)}`),
+      ].join(' · ')
+    : wauCal.missingAnchorHits
+      ? l('近 7 天参考窗口尚无锚点渠道请求', 'No anchor-channel hits in the 7d window yet')
+      : l(`近 7 天有效请求 ${report.rolling7dHits.toLocaleString(loc)}`, `7d hits ${report.rolling7dHits.toLocaleString(loc)}`);
+
+  const mauSub = hasMauCal
+    ? [
+        report.stickinessPct !== null ? l(`黏性 DAU/MAU ${report.stickinessPct}%`, `DAU/MAU ${report.stickinessPct}%`) : `iOS ${fmtNum(mauCal.scopedIos)} / Android ${fmtNum(mauCal.scopedAndroid)}`,
+        mauCal.range ? l(`区间 ${mauCal.range[0].toLocaleString(loc)}～${mauCal.range[1].toLocaleString(loc)}`, `Band ${mauCal.range[0].toLocaleString(loc)}–${mauCal.range[1].toLocaleString(loc)}`) : l(`近 30 天请求 ${report.rolling30dHits.toLocaleString(loc)}`, `30d hits ${report.rolling30dHits.toLocaleString(loc)}`),
+      ].join(' · ')
+    : mauCal.missingAnchorHits
+      ? l('近 30 天参考窗口尚无锚点渠道请求', 'No anchor-channel hits in the 30d window yet')
+      : l(`近 30 天有效请求 ${report.rolling30dHits.toLocaleString(loc)}`, `30d hits ${report.rolling30dHits.toLocaleString(loc)}`);
+
+  const lambdaMain = hasDauCal
+    ? (dauCal.mode === 'dual'
+        ? `iOS ${fmtLambda(dauCal.lambdaIos)} · And ${fmtLambda(dauCal.lambdaAndroid)}`
+        : fmtLambda(dauCal.lambdaIos ?? dauCal.lambdaAndroid))
+    : hasMauCal
+      ? l(`月系数 ${fmtLambda(mauCal.lambdaIos ?? mauCal.lambdaAndroid)}`, `30d ${fmtLambda(mauCal.lambdaIos ?? mauCal.lambdaAndroid)}`)
+      : '—';
+  const lambdaSub = dauCal.mode === 'dual' && dauCal.lambdaIos && dauCal.lambdaAndroid
+    ? l(
+        `双锚点校准 · 安卓/iOS 频次比 ${Math.round((dauCal.lambdaAndroid / dauCal.lambdaIos) * 100)}%（参考 ${dauCal.refDays} 天）`,
+        `Dual-anchor · Android/iOS rate ${Math.round((dauCal.lambdaAndroid / dauCal.lambdaIos) * 100)}% (${dauCal.refDays}d ref)`
+      )
+    : hasDauCal
+      ? l(`单锚点日均请求/活跃（参考 ${dauCal.refDays} 天）`, `Single-anchor hits/active/day (${dauCal.refDays}d ref)`)
+      : l('配置商店活跃锚点后自动标定', 'Calibrated once store anchor is saved');
+
+  const reqSub = [
+    l(`今日 ${report.todayHits.toLocaleString(loc)} · 昨日 ${report.yesterdayHits.toLocaleString(loc)}`, `Today ${report.todayHits.toLocaleString(loc)} · Yesterday ${report.yesterdayHits.toLocaleString(loc)}`),
+    report.legacyHits > 0 && bucket === 'clean'
+      ? l(`已隔离旧版 ${report.legacyHits.toLocaleString(loc)} (${legacyPct}%)`, `Isolated legacy ${report.legacyHits.toLocaleString(loc)} (${legacyPct}%)`)
+      : '',
+  ].filter(Boolean).join(' · ');
+
+  const kpiCards = `
+    <div class="kpi-grid">
+      <div class="kpi-card"><span>${l(`估算日均 DAU (${days}天)`, `Est. avg DAU (${days}d)`)}</span><b>${fmtNum(dauCal.scopedTotal)} ${fmtDelta(report.dauDeltaPct)}</b><small class="kpi-sub">${esc(dauSub)}</small></div>
+      <div class="kpi-card"><span>${l('估算周活 (WAU · 7天)', 'Est. WAU (7d)')}</span><b>${fmtNum(wauCal.scopedTotal)}</b><small class="kpi-sub">${esc(wauSub)}</small></div>
+      <div class="kpi-card"><span>${l('估算月活 (MAU · 30天)', 'Est. MAU (30d)')}</span><b>${fmtNum(mauCal.scopedTotal)}</b><small class="kpi-sub">${esc(mauSub)}</small></div>
+      <div class="kpi-card"><span>${l('iOS : Android 占比', 'iOS : Android split')}</span><b>${esc(activeRatioText)}</b><small class="kpi-sub">${hasDauCal && dauCal.mode === 'dual' ? l(`原始请求比 ${reqRatioText} · 已双锚点校准`, `Raw hits ${reqRatioText} · dual-calibrated`) : l(`按同口径请求占比（iOS ${iosHitsSum.toLocaleString(loc)} / And ${androidHitsSum.toLocaleString(loc)}）`, `By matched requests (iOS ${iosHitsSum.toLocaleString(loc)} / And ${androidHitsSum.toLocaleString(loc)})`)}</small></div>
+      <div class="kpi-card"><span>${l(`有效请求量 (${days}天)`, `Discovery hits (${days}d)`)}</span><b>${report.totalHits.toLocaleString(loc)} ${fmtDelta(report.hitsDeltaPct)}</b><small class="kpi-sub">${esc(reqSub)}</small></div>
+      <div class="kpi-card"><span>${l('标定请求系数 λ', 'Calibrated rate λ')}</span><b>${esc(lambdaMain)}</b><small class="kpi-sub">${esc(lambdaSub)}</small></div>
+    </div>`;
+
+  // Store anchor calibration panel
+  const anchor = report.anchor;
+  const iosAnchorDefault = anchor?.iosChannel || 'appstore';
+  const andAnchorDefault = anchor?.androidChannel || 'googleplay';
+  const channelOptions: [string, string][] = [...tagChoices(reg.channels)];
+  for (const slug of [iosAnchorDefault, andAnchorDefault]) {
+    if (slug && !channelOptions.some(([k]) => k === slug)) channelOptions.push([slug, slug]);
+  }
+  const anchorSummary = hasAnyAnchor
+    ? l(
+        `已配置锚点 · ${chLabel(iosAnchorDefault)} (Opt-in ${anchor!.iosOptInPct}%)${anchor!.androidDau || anchor!.androidWau || anchor!.androidMau ? ` + ${chLabel(andAnchorDefault)} 双锚点` : ''} · 更新于 ${fmtDate(anchor!.updatedAt, loc)}`,
+        `Anchors active · ${chLabel(iosAnchorDefault)} (Opt-in ${anchor!.iosOptInPct}%)${anchor!.androidDau || anchor!.androidWau || anchor!.androidMau ? ` + ${chLabel(andAnchorDefault)} dual` : ''} · Updated ${fmtDate(anchor!.updatedAt, loc)}`
+      )
+    : l('配置商店真实活跃锚点（App Store Connect / Google Play）', 'Configure store active anchors (App Store Connect / Google Play)');
+
+  const anchorPanel = selectedApp
+    ? `<section class="panel" id="anchor-calibration">
+        <details class="anchor-details"${hasAnyAnchor ? '' : ' open'}>
+          <summary class="anchor-summary"><span>${esc(anchorSummary)}</span></summary>
+          <p class="hint anchor-hint">${l(
+            'App Store Connect 的「活跃设备」仅包含同意共享分析的用户（Opt-in，通常约 25%–35%，可在 ASC 报表顶部查看），填写比例后会自动折算为全量 iOS 活跃；可选填入 Google Play 活跃数独立标定安卓系数 λ，用来更精准地反推官网 APK。',
+            'App Store Connect Active Devices only counts opted-in users (typically 25–35%, shown at the top of ASC analytics). Enter that percentage to scale to full iOS active users. Optionally add Google Play counts to calibrate Android separately and narrow the APK estimate.'
+          )}</p>
+          <form method="post" action="${url('/admin/apps/anchor', loc)}" class="anchor-form">
+            ${hidden('lang', loc)}${hidden('app', selectedApp)}
+            ${hidden('filterOs', selectedOs)}${hidden('filterChannel', selectedChannel)}
+            ${hidden('filterDays', String(days))}${hidden('filterBucket', bucket)}
+            <div class="anchor-block">
+              <h3>${l('主锚点 · iOS（App Store Connect）', 'Primary anchor · iOS (App Store Connect)')}</h3>
+              <div class="anchor-grid">
+                ${field(l('锚定渠道', 'Anchor channel'), select('iosChannel', channelOptions, iosAnchorDefault))}
+                ${field(l('共享分析比例 Opt-in (%)', 'Opt-in rate (%)'), `<input name="iosOptInPct" type="number" min="1" max="100" step="0.1" value="${esc(anchor ? anchor.iosOptInPct : 100)}" placeholder="31">`)}
+                ${field(l('日均活跃 (DAU)', 'Avg daily active (DAU)'), `<input name="iosDau" type="number" min="0" step="1" value="${anchor?.iosDau ? anchor.iosDau : ''}" placeholder="0">`)}
+                ${field(l('近 7 天活跃 (WAU)', '7-day active (WAU)'), `<input name="iosWau" type="number" min="0" step="1" value="${anchor?.iosWau ? anchor.iosWau : ''}" placeholder="0">`)}
+                ${field(l('近 30 天活跃 (MAU)', '30-day active (MAU)'), `<input name="iosMau" type="number" min="0" step="1" value="${anchor?.iosMau ? anchor.iosMau : ''}" placeholder="0">`)}
+              </div>
+            </div>
+            <div class="anchor-block">
+              <h3>${l('双锚点校准 · Android（Google Play，可选）', 'Dual-anchor calibration · Android (Google Play, optional)')}</h3>
+              <div class="anchor-grid anchor-grid-4">
+                ${field(l('锚定渠道', 'Anchor channel'), select('androidChannel', channelOptions, andAnchorDefault))}
+                ${field(l('日均活跃 (DAU)', 'Avg daily active (DAU)'), `<input name="androidDau" type="number" min="0" step="1" value="${anchor?.androidDau ? anchor.androidDau : ''}" placeholder="0">`)}
+                ${field(l('近 7 天活跃 (WAU)', '7-day active (WAU)'), `<input name="androidWau" type="number" min="0" step="1" value="${anchor?.androidWau ? anchor.androidWau : ''}" placeholder="0">`)}
+                ${field(l('近 30 天活跃 (MAU)', '30-day active (MAU)'), `<input name="androidMau" type="number" min="0" step="1" value="${anchor?.androidMau ? anchor.androidMau : ''}" placeholder="0">`)}
+              </div>
+            </div>
+            <div class="anchor-footer">
+              ${field(l('口径备注（可选）', 'Reference note (optional)'), `<input name="note" maxlength="120" value="${esc(anchor?.note || '')}" placeholder="${l('例如：ASC 2026-12 Opt-in 31%', 'e.g. ASC Dec 2026, 31% opt-in')}">`)}
+              <div class="actions">
+                <button class="btn primary" type="submit">${l('保存并重算', 'Save & calibrate')}</button>
+                ${hasAnyAnchor ? `<button class="btn" type="submit" name="action" value="clear">${l('清空锚点', 'Clear anchors')}</button>` : ''}
+              </div>
+            </div>
+          </form>
+        </details>
+      </section>`
+    : `<section class="panel" id="anchor-calibration">
+        <div class="section-head"><h2>${l('商店锚点反推活跃规模', 'Store-anchor active estimation')}</h2></div>
+        <p class="hint">${l('锚点校准按单个应用独立维护。点击下方应用进入专属视图，填入 App Store Connect（及可选 Google Play）真实活跃数即可反推全渠道 DAU / WAU / MAU：', 'Anchor calibration is stored per app. Pick an app below to enter App Store Connect (and optional Google Play) active counts and estimate DAU / WAU / MAU across all channels:')}</p>
+        <div class="pill-bar">${reg.apps.map(a => `<a class="btn small" href="${buildPath('/admin/apps', { app: a.slug })}">${esc(a.name)} →</a>`).join('')}</div>
+      </section>`;
+
+  // Dual-anchor calibration strip (shown when any period is in dual mode)
+  const dualNotes: string[] = [];
+  if (dauCal.mode === 'dual' && dauCal.range) {
+    dualNotes.push(l(
+      `DAU 双锚点 ${fmtNum(dauCal.appTotal)} vs 仅 iOS 单锚点 ${fmtNum(dauCal.singleAnchorAppTotal)}（区间 ${dauCal.range[0].toLocaleString(loc)}～${dauCal.range[1].toLocaleString(loc)}）`,
+      `DAU dual ${fmtNum(dauCal.appTotal)} vs iOS-only ${fmtNum(dauCal.singleAnchorAppTotal)} (band ${dauCal.range[0].toLocaleString(loc)}–${dauCal.range[1].toLocaleString(loc)})`
+    ));
+  }
+  if (wauCal.mode === 'dual' && wauCal.range) {
+    dualNotes.push(l(
+      `WAU 双锚点 ${fmtNum(wauCal.appTotal)} vs 仅 iOS 单锚点 ${fmtNum(wauCal.singleAnchorAppTotal)}（区间 ${wauCal.range[0].toLocaleString(loc)}～${wauCal.range[1].toLocaleString(loc)}）`,
+      `WAU dual ${fmtNum(wauCal.appTotal)} vs iOS-only ${fmtNum(wauCal.singleAnchorAppTotal)} (band ${wauCal.range[0].toLocaleString(loc)}–${wauCal.range[1].toLocaleString(loc)})`
+    ));
+  }
+  if (mauCal.mode === 'dual' && mauCal.range) {
+    dualNotes.push(l(
+      `MAU 双锚点 ${fmtNum(mauCal.appTotal)} vs 仅 iOS 单锚点 ${fmtNum(mauCal.singleAnchorAppTotal)}（区间 ${mauCal.range[0].toLocaleString(loc)}～${mauCal.range[1].toLocaleString(loc)}）`,
+      `MAU dual ${fmtNum(mauCal.appTotal)} vs iOS-only ${fmtNum(mauCal.singleAnchorAppTotal)} (band ${mauCal.range[0].toLocaleString(loc)}–${mauCal.range[1].toLocaleString(loc)})`
+    ));
+  }
+  const calibrationBandHtml = dualNotes.length
+    ? `<p class="anchor-band">${l('双锚点交叉校验：', 'Dual-anchor cross-check: ')}${esc(dualNotes.join(' · '))}</p>`
+    : '';
+
+  // Daily trend chart & table
+  const maxDayPrimary = hasDauCal
+    ? Math.max(1, ...report.days.map(d => d.estDau ?? 0))
+    : Math.max(1, ...report.days.map(d => d.iosHits));
+  const maxDaySecondary = hasDauCal
+    ? Math.max(1, ...report.days.map(d => d.totalHits))
+    : Math.max(1, ...report.days.map(d => d.androidHits));
+
   const dayRows = [...report.days].reverse().map(d => {
-    const avg = d.totalDau > 0 ? fmtAvg(d.opens / d.totalDau) : '—';
-    return `<tr><th scope="row">${date(d.day)}</th><td>${d.totalDau.toLocaleString(loc)}</td><td>${d.opens.toLocaleString(loc)}</td><td>${avg}</td><td>${d.iosDau.toLocaleString(loc)}</td><td>${d.androidDau.toLocaleString(loc)}</td><td>${d.requests.toLocaleString(loc)}</td></tr>`;
+    const mob = d.iosHits + d.androidHits;
+    const split = mob > 0 ? `${Math.round(d.iosHits * 100 / mob)}:${Math.round(d.androidHits * 100 / mob)}` : '—';
+    const dayLabel = date(d.day) + (d.isToday ? ` <span class="tag-badge">${l('今日', 'Today')}</span>` : '');
+    if (hasDauCal) {
+      return `<tr><th scope="row">${dayLabel}</th><td>${fmtNum(d.estDau)}</td><td>${fmtNum(d.iosEstDau)}</td><td>${fmtNum(d.androidEstDau)}</td><td>${d.totalHits.toLocaleString(loc)}</td><td>${split}</td></tr>`;
+    }
+    return `<tr><th scope="row">${dayLabel}</th><td>${d.totalHits.toLocaleString(loc)}</td><td>${d.iosHits.toLocaleString(loc)}</td><td>${d.androidHits.toLocaleString(loc)}</td><td>${split}</td><td>${d.legacyHits.toLocaleString(loc)}</td></tr>`;
   }).join('');
 
+  // Monthly & weekly series
+  const maxMonthVal = hasMauCal
+    ? Math.max(1, ...report.monthlySeries.map(m => m.estActive ?? 0))
+    : Math.max(1, ...report.monthlySeries.map(m => m.hits));
+  const maxWeekVal = hasWauCal
+    ? Math.max(1, ...report.weeklySeries.map(w => w.estActive ?? 0))
+    : Math.max(1, ...report.weeklySeries.map(w => w.hits));
+
   const monthRows = [...report.monthlySeries].reverse().map(m => {
-    const avg = m.active > 0 ? fmtAvg(m.opens / m.active) : '—';
-    const mob = m.iosActive + m.androidActive;
-    const split = mob > 0 ? `${Math.round(m.iosActive * 100 / mob)}:${Math.round(m.androidActive * 100 / mob)}` : '—';
-    return `<tr><th scope="row">${esc(m.period)}</th><td>${m.active.toLocaleString(loc)}</td><td>${m.opens.toLocaleString(loc)}</td><td>${avg}</td><td>${split}</td></tr>`;
+    const mob = m.iosHits + m.androidHits;
+    const split = mob > 0 ? `${Math.round(m.iosHits * 100 / mob)}:${Math.round(m.androidHits * 100 / mob)}` : '—';
+    const label = esc(m.period) + (m.isCurrent ? ` <span class="tag-badge">${l('本月', 'Now')}</span>` : '');
+    return `<tr><th scope="row">${label}</th><td>${m.hits.toLocaleString(loc)}</td>${hasMauCal ? `<td>${fmtNum(m.estActive)}</td>` : ''}<td>${split}</td></tr>`;
   }).join('');
 
   const weekRows = [...report.weeklySeries].reverse().map(w => {
-    const avg = w.active > 0 ? fmtAvg(w.opens / w.active) : '—';
-    return `<tr><th scope="row">${esc(w.period)}</th><td>${w.active.toLocaleString(loc)}</td><td>${w.opens.toLocaleString(loc)}</td><td>${avg}</td></tr>`;
+    const mob = w.iosHits + w.androidHits;
+    const split = mob > 0 ? `${Math.round(w.iosHits * 100 / mob)}:${Math.round(w.androidHits * 100 / mob)}` : '—';
+    const label = esc(w.period) + (w.isCurrent ? ` <span class="tag-badge">${l('本周', 'Now')}</span>` : '');
+    return `<tr><th scope="row">${label}</th><td>${w.hits.toLocaleString(loc)}</td>${hasWauCal ? `<td>${fmtNum(w.estActive)}</td>` : ''}<td>${split}</td></tr>`;
   }).join('');
 
   const osRows = report.osBreakdown.map(x => {
-    const share = osTotal ? Math.round(x.estDau * 100 / osTotal) + '%' : '—';
-    return `<tr><th scope="row">${esc(osLabel(x.key))}</th><td>${x.estDau.toLocaleString(loc)}</td><td>${share}</td><td>${x.opens.toLocaleString(loc)}</td><td>${fmtAvg(x.avgOpensPerUser)}</td></tr>`;
+    return `<tr><th scope="row">${esc(osLabel(x.key))}</th><td>${x.hits.toLocaleString(loc)}</td><td>${x.sharePct}%</td><td>${fmtNum(x.estDau)}</td><td>${fmtNum(x.estWau)}</td><td>${fmtNum(x.estMau)}</td></tr>`;
   }).join('');
 
   const chRows = report.channelBreakdown.map(x => {
-    const share = chTotal ? Math.round(x.estDau * 100 / chTotal) + '%' : '—';
-    return `<tr><th scope="row">${esc(chLabel(x.key))}</th><td>${x.estDau.toLocaleString(loc)}</td><td>${share}</td><td>${x.opens.toLocaleString(loc)}</td><td>${fmtAvg(x.avgOpensPerUser)}</td><td>${(x.monthMau ?? 0).toLocaleString(loc)}</td></tr>`;
+    const badge = x.isAnchor === 'ios'
+      ? ` <span class="tag-badge">${l('主锚点', 'Anchor')}</span>`
+      : x.isAnchor === 'android'
+        ? ` <span class="tag-badge">${l('双锚点', 'Dual')}</span>`
+        : '';
+    return `<tr><th scope="row">${esc(chLabel(x.key))}${badge}</th><td>${x.hits.toLocaleString(loc)}</td><td>${x.sharePct}%</td><td>${fmtNum(x.estDau)}</td><td>${fmtNum(x.estWau)}</td><td>${fmtNum(x.estMau)}</td></tr>`;
   }).join('');
 
   const pollRows = report.pollStats.map(p => {
@@ -237,55 +436,73 @@ export function appActivityHtml(
   }).join('');
 
   const hasFilter = !!(selectedApp || selectedOs || selectedChannel);
+  const showBucketToggle = report.legacyHits > 0 || bucket === 'all';
 
-  return `${back(loc)}<div class="title-row"><div class="heading"><h1>${l('应用活度与使用报表', 'App activity & usage report')}</h1><p>${l('零设备 ID、零原始 IP 落库：由客户端本地按自然日 / 周 / 月去重并汇总离线打开次数，随投票发现接口顺路匿名累加。', 'Zero device IDs or raw IPs: deduplicated locally by calendar day/week/month with offline open backfill via poll discovery.')}</p></div>
+  return `${back(loc)}<div class="title-row"><div class="heading"><h1>${l('应用活跃估算与渠道分布', 'App activity & channel estimates')}</h1><p>${l('零设备 ID、零 IP 指纹：仅对投票发现接口按渠道统计纯聚合请求量，结合你在应用商店后台获取的真实活跃数反推整体 DAU / WAU / MAU。', 'Zero device IDs or IP fingerprints: aggregates pure per-channel discovery hits and combines them with your store-reported active anchors to estimate DAU, WAU and MAU.')}</p></div>
     <div class="ws-head-tools">
       <nav class="segments ws-segments" aria-label="${l('时间范围', 'Time period')}">${[7, 14, 30, 90].map(n => `<a href="${buildPath('/admin/apps', { days: n })}"${days === n ? ' aria-current="true"' : ''}>${n} ${l('天', 'd')}</a>`).join('')}</nav>
+      ${showBucketToggle ? `<nav class="segments ws-segments" aria-label="${l('请求口径', 'Request bucket')}"><a href="${buildPath('/admin/apps', { bucket: 'clean' })}"${bucket === 'clean' ? ' aria-current="true"' : ''}>${l('仅新版 3h', 'Clean 3h')}</a><a href="${buildPath('/admin/apps', { bucket: 'all' })}"${bucket === 'all' ? ' aria-current="true"' : ''}>${l('全部', 'All')}</a></nav>` : ''}
       <a class="btn small" href="${buildPath('/admin/apps/export')}">${l('导出 CSV ↓', 'Export CSV ↓')}</a>
     </div></div>
-    <section class="panel"><form method="get" action="/admin/apps" class="ws-filter-form" data-auto-select>${hidden('lang', loc)}${days !== 7 ? hidden('days', String(days)) : ''}
+    ${notice(message, loc)}${bucketNotice}
+    <section class="panel"><form method="get" action="/admin/apps" class="ws-filter-form" data-auto-select>${hidden('lang', loc)}${days !== 7 ? hidden('days', String(days)) : ''}${bucket === 'all' ? hidden('bucket', 'all') : ''}
       ${field(l('应用', 'App'), select('app', [['', l('全部已注册应用', 'All apps')], ...tagChoices(reg.apps)], selectedApp))}
       ${field(l('平台', 'Platform'), select('os', [['', l('全部平台', 'All platforms')], ['iOS', 'iOS'], ['Android', 'Android']], selectedOs))}
       ${field(l('分发渠道', 'Channel'), select('channel', [['', l('全部渠道', 'All channels')], ...tagChoices(reg.channels)], selectedChannel))}
       <button class="btn small ws-apply">${l('应用筛选', 'Apply')}</button>${hasFilter ? `<a class="text-btn" href="${buildPath('/admin/apps', { app: '', os: '', channel: '' })}">${l('重置', 'Reset')}</a>` : ''}</form>
-      <div class="kpi-grid">
-        <div class="kpi-card"><span>${l('今日日活 (DAU)', 'Today DAU')}</span><b>${report.todayDau.toLocaleString(loc)}</b><small class="kpi-sub">${l(`昨日 ${report.yesterdayDau.toLocaleString(loc)} · iOS ${report.todayIosDau} / Android ${report.todayAndroidDau}`, `Yesterday ${report.yesterdayDau.toLocaleString(loc)} · iOS ${report.todayIosDau} / Android ${report.todayAndroidDau}`)}</small></div>
-        <div class="kpi-card"><span>${l('今日打开次数', 'Today opens')}</span><b>${report.todayOpens.toLocaleString(loc)}</b><small class="kpi-sub">${l(`人均 ${fmtAvg(report.todayAvgOpens)} 次 · 昨日 ${report.yesterdayOpens.toLocaleString(loc)}`, `${fmtAvg(report.todayAvgOpens)}/user · Yesterday ${report.yesterdayOpens.toLocaleString(loc)}`)}</small></div>
-        <div class="kpi-card"><span>${l('本周周活 (WAU)', 'This week WAU')}</span><b>${report.thisWeekWau.toLocaleString(loc)}</b><small class="kpi-sub">${esc(report.thisWeekKey)} · ${l(`累计打开 ${report.thisWeekOpens.toLocaleString(loc)}`, `${report.thisWeekOpens.toLocaleString(loc)} opens`)}</small></div>
-        <div class="kpi-card"><span>${l('本月月活 (MAU)', 'This month MAU')}</span><b>${report.thisMonthMau.toLocaleString(loc)}</b><small class="kpi-sub">${esc(report.thisMonthKey)} · ${report.stickinessPct !== null ? l(`黏性 DAU/MAU ${report.stickinessPct}%`, `DAU/MAU ${report.stickinessPct}%`) : l(`累计打开 ${report.thisMonthOpens.toLocaleString(loc)}`, `${report.thisMonthOpens.toLocaleString(loc)} opens`)}</small></div>
-        <div class="kpi-card"><span>${l(`期均日活 (${days}天)`, `Avg DAU (${days}d)`)}</span><b>${report.avgDau.toLocaleString(loc)} ${fmtDelta(report.dauDeltaPct)}</b><small class="kpi-sub">${l(`日均打开 ${report.avgDailyOpens.toLocaleString(loc)} · 人均 ${fmtAvg(report.avgOpensPerUser)} 次`, `Avg ${report.avgDailyOpens.toLocaleString(loc)} opens/d · ${fmtAvg(report.avgOpensPerUser)}/user`)}</small></div>
-        <div class="kpi-card"><span>${l('iOS : Android 比例', 'iOS : Android')}</span><b>${ratioText}</b><small class="kpi-sub">${esc(opensRatioSub)}</small></div>
-      </div></section>
-    <section class="panel"><div class="section-head"><h2>${l('每日日活与打开趋势（UTC）', 'Daily DAU & opens trend (UTC)')}</h2><span class="hint">${esc(scopeParts.join(' · '))}</span></div>
-      <p class="hint">${l('柱高按各自最大值归一化展示（黄色为日活 DAU，灰色为每日打开次数，悬停可看精确数值与人均打开）。离线打开会在下次联网后自动补归到对应日期。', 'Bars are normalized per series (gold: DAU, gray: daily opens; hover for exact values). Offline opens backfill to their original UTC day on next sync.')}</p>
-      <div class="legend"><span><i></i>${l('日活 (DAU)', 'DAU')}</span><span><i></i>${l('每日打开次数', 'Daily opens')}</span></div>
+      ${kpiCards}${calibrationBandHtml}</section>
+    ${anchorPanel}
+    <section class="panel"><div class="section-head"><h2>${hasDauCal ? l('每日估算 DAU 与请求趋势（UTC）', 'Daily estimated DAU & requests (UTC)') : l('每日分平台请求趋势（UTC）', 'Daily discovery hits by platform (UTC)')}</h2><span class="hint">${esc(scopeParts.join(' · '))}</span></div>
+      <p class="hint">${hasDauCal
+        ? l('黄色为按锚点反推的每日估算 DAU，灰色为当日有效请求数；今日为进行中的自然日，将在 UTC 0 点后完整归档。', 'Gold bars show anchor-calibrated daily DAU; gray bars show discovery hits. Today is still accumulating until 00:00 UTC.')
+        : l('黄色为 iOS 请求数，灰色为 Android 请求数；配置商店锚点后将自动切换为估算 DAU 走势。', 'Gold bars show iOS hits and gray bars show Android hits. Configure store anchors above to plot calibrated daily DAU.')}</p>
+      <div class="legend"><span><i></i>${hasDauCal ? l('估算 DAU', 'Est. DAU') : 'iOS'}</span><span><i></i>${hasDauCal ? l('有效请求数', 'Discovery hits') : 'Android'}</span></div>
       <div class="trend" aria-hidden="true">${report.days.map(d => {
-        const avg = d.totalDau > 0 ? fmtAvg(d.opens / d.totalDau) : '0';
-        const dauH = d.totalDau > 0 ? Math.max(4, Math.round(d.totalDau * 100 / maxDayDau)) : 0;
-        const openH = d.opens > 0 ? Math.max(4, Math.round(d.opens * 100 / maxDayOpens)) : 0;
-        return `<div title="${date(d.day)} · DAU ${d.totalDau} (iOS ${d.iosDau} / Android ${d.androidDau}) · ${l('打开', 'Opens')} ${d.opens} (${l('人均', 'Avg')} ${avg}) · ${l('拉取', 'Req')} ${d.requests}"><i style="height:${dauH}%"></i><i style="height:${openH}%"></i></div>`;
+        const primaryVal = hasDauCal ? (d.estDau ?? 0) : d.iosHits;
+        const secondaryVal = hasDauCal ? d.totalHits : d.androidHits;
+        const h1 = primaryVal > 0 ? Math.max(4, Math.round(primaryVal * 100 / maxDayPrimary)) : 0;
+        const h2 = secondaryVal > 0 ? Math.max(4, Math.round(secondaryVal * 100 / maxDaySecondary)) : 0;
+        const tip = hasDauCal
+          ? `${date(d.day)} · ${l('估算 DAU', 'Est. DAU')} ${fmtNum(d.estDau)} (iOS ${fmtNum(d.iosEstDau)} / And ${fmtNum(d.androidEstDau)}) · ${l('请求', 'Hits')} ${d.totalHits}`
+          : `${date(d.day)} · ${l('请求', 'Hits')} ${d.totalHits} (iOS ${d.iosHits} / Android ${d.androidHits})`;
+        return `<div title="${esc(tip)}"><i style="height:${h1}%"></i><i style="height:${h2}%"></i></div>`;
       }).join('')}</div>
       ${report.days.length ? `<div class="trend-axis"><span>${date(report.days[0].day)}</span><span>${date(report.days[report.days.length - 1].day)}</span></div>` : ''}
-      <details open><summary>${l('每日明细表（UTC）', 'Daily breakdown table (UTC)')}</summary><div class="table-frame scroll"><table><thead><tr><th>${l('日期', 'Date')}</th><th>${l('日活', 'DAU')}</th><th>${l('打开次数', 'Opens')}</th><th>${l('人均打开', 'Opens/DAU')}</th><th>iOS</th><th>Android</th><th>${l('拉取次数', 'Requests')}</th></tr></thead><tbody>${dayRows}</tbody></table></div></details></section>
+      <details open><summary>${l('每日明细表（UTC）', 'Daily breakdown table (UTC)')}</summary><div class="table-frame scroll"><table><thead><tr>${hasDauCal
+        ? `<th>${l('日期', 'Date')}</th><th>${l('估算 DAU', 'Est. DAU')}</th><th>iOS</th><th>Android</th><th>${l('有效请求', 'Hits')}</th><th>iOS:And</th>`
+        : `<th>${l('日期', 'Date')}</th><th>${l('有效请求', 'Hits')}</th><th>iOS</th><th>Android</th><th>iOS:And</th><th>${l('旧版隔离', 'Legacy')}</th>`
+      }</tr></thead><tbody>${dayRows}</tbody></table></div></details></section>
     <div class="reg-grid">
-      <section class="panel"><div class="section-head"><h2>${l('月活走势（MAU · 近 6 个月）', 'Monthly active (MAU · 6m)')}</h2><span class="hint">${l(`本月 ${report.thisMonthMau.toLocaleString(loc)}`, `Current ${report.thisMonthMau.toLocaleString(loc)}`)}</span></div>
-        <div class="mini-trend" aria-hidden="true">${report.monthlySeries.map(m => `<div title="${esc(m.period)} · MAU ${m.active} · ${l('打开', 'Opens')} ${m.opens}"><i style="height:${m.active > 0 ? Math.max(6, Math.round(m.active * 100 / maxMonthActive)) : 0}%"></i><span>${loc === 'en' ? esc(m.period.slice(5)) : `${Number(m.period.slice(5))}月`}</span></div>`).join('')}</div>
-        <div class="table-frame scroll"><table><thead><tr><th>${l('月份', 'Month')}</th><th>MAU</th><th>${l('月打开', 'Opens')}</th><th>${l('月人均', 'Opens/MAU')}</th><th>iOS:And</th></tr></thead><tbody>${monthRows}</tbody></table></div></section>
-      <section class="panel"><div class="section-head"><h2>${l('周活走势（WAU · 近 8 周）', 'Weekly active (WAU · 8w)')}</h2><span class="hint">${l(`本周 ${report.thisWeekWau.toLocaleString(loc)}`, `Current ${report.thisWeekWau.toLocaleString(loc)}`)}</span></div>
-        <div class="mini-trend" aria-hidden="true">${report.weeklySeries.map(w => `<div title="${esc(w.period)} · WAU ${w.active} · ${l('打开', 'Opens')} ${w.opens}"><i style="height:${w.active > 0 ? Math.max(6, Math.round(w.active * 100 / maxWeekActive)) : 0}%"></i><span>${esc(w.period.slice(5))}</span></div>`).join('')}</div>
-        <div class="table-frame scroll"><table><thead><tr><th>${l('自然周', 'ISO week')}</th><th>WAU</th><th>${l('周打开', 'Opens')}</th><th>${l('周人均', 'Opens/WAU')}</th></tr></thead><tbody>${weekRows}</tbody></table></div></section>
+      <section class="panel"><div class="section-head"><h2>${hasMauCal ? l('月度走势（近 6 个月 · 含估算 MAU）', 'Monthly trend (6m · est. MAU)') : l('月度请求走势（近 6 个月）', 'Monthly discovery hits (6m)')}</h2><span class="hint">${hasMauCal ? l(`近 30 天估算 ${fmtNum(mauCal.scopedTotal)}`, `Rolling 30d ${fmtNum(mauCal.scopedTotal)}`) : l(`近 30 天请求 ${report.rolling30dHits.toLocaleString(loc)}`, `Rolling 30d ${report.rolling30dHits.toLocaleString(loc)}`)}</span></div>
+        <div class="mini-trend" aria-hidden="true">${report.monthlySeries.map(m => {
+          const v = hasMauCal ? (m.estActive ?? 0) : m.hits;
+          const tip = hasMauCal
+            ? `${m.period} · ${l('估算 MAU', 'Est. MAU')} ${fmtNum(m.estActive)} · ${l('请求', 'Hits')} ${m.hits}`
+            : `${m.period} · ${l('请求', 'Hits')} ${m.hits}`;
+          return `<div title="${esc(tip)}"><i style="height:${v > 0 ? Math.max(6, Math.round(v * 100 / maxMonthVal)) : 0}%"></i><span>${loc === 'en' ? esc(m.period.slice(5)) : `${Number(m.period.slice(5))}月`}</span></div>`;
+        }).join('')}</div>
+        <div class="table-frame scroll"><table><thead><tr><th>${l('月份', 'Month')}</th><th>${l('有效请求', 'Hits')}</th>${hasMauCal ? `<th>${l('估算 MAU', 'Est. MAU')}</th>` : ''}<th>iOS:And</th></tr></thead><tbody>${monthRows}</tbody></table></div></section>
+      <section class="panel"><div class="section-head"><h2>${hasWauCal ? l('周度走势（近 8 周 · 含估算 WAU）', 'Weekly trend (8w · est. WAU)') : l('周度请求走势（近 8 周）', 'Weekly discovery hits (8w)')}</h2><span class="hint">${hasWauCal ? l(`近 7 天估算 ${fmtNum(wauCal.scopedTotal)}`, `Rolling 7d ${fmtNum(wauCal.scopedTotal)}`) : l(`近 7 天请求 ${report.rolling7dHits.toLocaleString(loc)}`, `Rolling 7d ${report.rolling7dHits.toLocaleString(loc)}`)}</span></div>
+        <div class="mini-trend" aria-hidden="true">${report.weeklySeries.map(w => {
+          const v = hasWauCal ? (w.estActive ?? 0) : w.hits;
+          const tip = hasWauCal
+            ? `${w.period} · ${l('估算 WAU', 'Est. WAU')} ${fmtNum(w.estActive)} · ${l('请求', 'Hits')} ${w.hits}`
+            : `${w.period} · ${l('请求', 'Hits')} ${w.hits}`;
+          return `<div title="${esc(tip)}"><i style="height:${v > 0 ? Math.max(6, Math.round(v * 100 / maxWeekVal)) : 0}%"></i><span>${esc(w.period.slice(5))}</span></div>`;
+        }).join('')}</div>
+        <div class="table-frame scroll"><table><thead><tr><th>${l('自然周', 'ISO week')}</th><th>${l('有效请求', 'Hits')}</th>${hasWauCal ? `<th>${l('估算 WAU', 'Est. WAU')}</th>` : ''}<th>iOS:And</th></tr></thead><tbody>${weekRows}</tbody></table></div></section>
     </div>
     <div class="reg-grid">
-      <section class="panel"><h2>${l('平台分布与使用频次', 'Platform split & engagement')}</h2>
+      <section class="panel"><h2>${l('平台分布与估算规模', 'Platform share & estimates')}</h2>
         ${report.osBreakdown.length
-          ? report.osBreakdown.map(x => bar(osLabel(x.key), x.estDau, osTotal ? Math.round(x.estDau * 100 / osTotal) : 0, `${x.opens.toLocaleString(loc)} ${l('次打开', 'opens')} · ${l('人均', 'avg')} ${fmtAvg(x.avgOpensPerUser)}`)).join('') +
-            `<div class="table-frame scroll ws-subtable"><table><thead><tr><th>${l('平台', 'Platform')}</th><th>${l('累计日活', 'Sum DAU')}</th><th>${l('占比', 'Share')}</th><th>${l('打开次数', 'Opens')}</th><th>${l('人均打开', 'Opens/DAU')}</th></tr></thead><tbody>${osRows}</tbody></table></div>`
-          : `<p class="empty">${l('暂无平台记录', 'No platform activity yet')}</p>`}</section>
-      <section class="panel"><h2>${l('分发渠道占比与月活', 'Distribution channels & MAU')}</h2>
+          ? report.osBreakdown.map(x => bar(osLabel(x.key), x.hits, x.sharePct, x.estDau !== null ? l(`估算 DAU ${x.estDau.toLocaleString(loc)}`, `Est. DAU ${x.estDau.toLocaleString(loc)}`) : undefined)).join('') +
+            `<div class="table-frame scroll ws-subtable"><table><thead><tr><th>${l('平台', 'Platform')}</th><th>${l('请求数', 'Hits')}</th><th>${l('占比', 'Share')}</th><th>${l('估算 DAU', 'Est. DAU')}</th><th>${l('估算 WAU', 'Est. WAU')}</th><th>${l('估算 MAU', 'Est. MAU')}</th></tr></thead><tbody>${osRows}</tbody></table></div>`
+          : `<p class="empty">${l('暂无平台请求记录', 'No platform requests yet')}</p>`}</section>
+      <section class="panel"><h2>${l('分发渠道占比与估算规模', 'Distribution channels & estimates')}</h2>
         ${report.channelBreakdown.length
-          ? report.channelBreakdown.map(x => bar(chLabel(x.key), x.estDau, chTotal ? Math.round(x.estDau * 100 / chTotal) : 0, `${x.opens.toLocaleString(loc)} ${l('次打开', 'opens')}`)).join('') +
-            `<div class="table-frame scroll ws-subtable"><table><thead><tr><th>${l('渠道', 'Channel')}</th><th>${l('累计日活', 'Sum DAU')}</th><th>${l('占比', 'Share')}</th><th>${l('打开', 'Opens')}</th><th>${l('人均', 'Avg')}</th><th>${l('本月 MAU', 'Month MAU')}</th></tr></thead><tbody>${chRows}</tbody></table></div>`
-          : `<p class="empty">${l('暂无渠道记录', 'No channel activity yet')}</p>`}</section>
+          ? report.channelBreakdown.map(x => bar(chLabel(x.key), x.hits, x.sharePct, x.estDau !== null ? l(`估算 DAU ${x.estDau.toLocaleString(loc)}`, `Est. DAU ${x.estDau.toLocaleString(loc)}`) : undefined)).join('') +
+            `<div class="table-frame scroll ws-subtable"><table><thead><tr><th>${l('渠道', 'Channel')}</th><th>${l('请求数', 'Hits')}</th><th>${l('占比', 'Share')}</th><th>${l('估算 DAU', 'Est. DAU')}</th><th>${l('估算 WAU', 'Est. WAU')}</th><th>${l('估算 MAU', 'Est. MAU')}</th></tr></thead><tbody>${chRows}</tbody></table></div>`
+          : `<p class="empty">${l('暂无渠道请求记录', 'No channel requests yet')}</p>`}</section>
     </div>
     <section class="panel"><h2>${l('问卷触达与提交（App 来源）', 'Poll reach & submissions (App source)')}</h2>
       ${pollRows ? `<div class="table-frame scroll"><table><thead><tr><th>${l('问卷', 'Poll')}</th><th>${l('投放渠道', 'Channels')}</th><th>${l('状态', 'Status')}</th><th>${l('浏览', 'Views')}</th><th>${l('答卷', 'Responses')}</th><th>${l('转化', 'Rate')}</th></tr></thead><tbody>${pollRows}</tbody></table></div>` : `<p class="empty">${l('暂无关联问卷', 'No linked polls yet')}</p>`}</section>`;

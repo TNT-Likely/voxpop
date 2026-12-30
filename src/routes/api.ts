@@ -1,12 +1,12 @@
 import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppSource, Env } from '../types';
-import { APP_ACTIVITY_BACKFILL_DAYS, clampInt, creationId, hmacHex, isAppTag, isClosed, isIsoDay, isMetricKey, isMetricValue } from '../lib/util';
+import { clampInt, creationId, hmacHex, isAppTag, isClosed, isMetricKey, isMetricValue, utcDayStartSec } from '../lib/util';
 import {
   buildResults, countRecentByCreator, createPoll, getOptionsByQuestionIds, getPoll, getQuestions,
-  hasResponded, insertEvent, listForAppFeed, recordAppActivity, respondToPoll,
-  type AppActivityCounts,
+  hasResponded, insertEvent, listForAppFeed, recordAppFeedRequest, respondToPoll,
 } from '../lib/db';
+import { classifyAppFeedBucket, detectAppOs, isAppFeedClient } from '../lib/app-metrics';
 import { ensureVid, voterHash } from '../lib/identity';
 import { challengeError } from '../lib/turnstile';
 import { validateAnswers } from '../lib/validate';
@@ -271,36 +271,10 @@ api.post('/api/public/polls', async (c) => {
   }
 });
 
-function detectAppOs(channel: string): string {
-  if (channel === 'appstore' || channel === 'ipa') return 'iOS';
-  if (channel === 'apk' || channel === 'googleplay') return 'Android';
-  return 'Other';
-}
+const LEGACY_ACTIVITY_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-function parseAppActivity(id: string | undefined, codes: string | undefined) {
-  if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) || !codes) {
-    return;
-  }
-
-  const maxDays = APP_ACTIVITY_BACKFILL_DAYS + 1;
-  if (codes.length > 19 * maxDays) return;
-  const tokens = codes.split(',');
-  if (tokens.length > maxDays) return;
-
-  const days: AppActivityCounts[] = [];
-  let previousDay = '';
-  for (const token of tokens) {
-    const match = /^(\d{4}-\d{2}-\d{2}):([1-9]\d?|100):([01])([01])([01])$/.exec(token);
-    if (!match) return;
-    const [, day, opens, newDay, newWeek, newMonth] = match;
-    if (day <= previousDay || !isIsoDay(day)) return;
-    days.push({ day, opens: Number(opens), newDay: Number(newDay), newWeek: Number(newWeek), newMonth: Number(newMonth) });
-    previousDay = day;
-  }
-  return { id, days };
-}
-
-// 新版 App 随投票发现请求提交匿名活动批次，旧版仍可拉取问卷。
+// App 问卷发现接口：零指纹纯聚合按渠道统计请求量，不落库任何 IP/UA/设备标识。
+// 对仍携带旧版 activity_id 的 4.1.x–4.2.x 客户端直接回执清空其本地重试队列，且隔离到 legacy 桶避免污染新版 3h 渠道占比。
 api.get('/api/app/polls', async (c) => {
   const app = (c.req.query('app') ?? '').trim().toLowerCase();
   const channel = (c.req.query('channel') ?? '').trim().toLowerCase();
@@ -310,21 +284,22 @@ api.get('/api/app/polls', async (c) => {
   const limit = clampInt(c.req.query('limit'), 1, 50, 10);
   const offset = clampInt(c.req.query('offset'), 0, 100000, 0);
   const rows = await listForAppFeed(c.env.DB, app, channel, limit, offset);
-  let activityAck: string | undefined;
-  if (c.env.APP_METRICS_ENABLED === 'true' && app && offset === 0) {
-    const batch = parseAppActivity(c.req.query('activity_id'), c.req.query('activity_days'));
-    if (batch) {
-      try {
-        const allowed = !c.env.RL || (await c.env.RL.limit({
-          key: 'app-activity:' + (c.req.header('CF-Connecting-IP') ?? 'unknown'),
-        })).success;
-        if (allowed && await recordAppActivity(c.env.DB, { ...batch, app, channel, os: detectAppOs(channel) })) {
-          activityAck = batch.id;
-        }
-      } catch {
-        // 问卷发现继续返回，客户端下次重试同一批次。
-        console.warn('VoxPop: app activity write failed');
+  const rawActivityId = c.req.query('activity_id');
+  const activityAck = rawActivityId && LEGACY_ACTIVITY_ID_RE.test(rawActivityId) ? rawActivityId : undefined;
+
+  if (c.env.APP_METRICS_ENABLED === 'true' && app && offset === 0 && isAppFeedClient(c.req.raw.headers)) {
+    try {
+      const allowed = !c.env.RL || (await c.env.RL.limit({
+        key: 'app-feed-hit:' + (c.req.header('CF-Connecting-IP') ?? 'unknown'),
+      })).success;
+      if (allowed) {
+        const day = new Date(utcDayStartSec(0) * 1000).toISOString().slice(0, 10);
+        const bucket = classifyAppFeedBucket(c.req.query());
+        await recordAppFeedRequest(c.env.DB, { day, app, channel, os: detectAppOs(channel), bucket });
       }
+    } catch {
+      // 问卷发现继续返回，不影响客户端正常拉取。
+      console.warn('VoxPop: app feed hit write failed');
     }
   }
   const locale = localeOf(c, false);

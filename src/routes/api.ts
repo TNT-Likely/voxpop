@@ -1,12 +1,13 @@
 import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppSource, Env } from '../types';
-import { APP_ACTIVITY_BACKFILL_DAYS, clampInt, creationId, hmacHex, isAppTag, isClosed, isIsoDay, isMetricKey, isMetricValue } from '../lib/util';
+import { APP_ACTIVITY_BACKFILL_DAYS, clampInt, creationId, hmacHex, isAppTag, isClosed, isIsoDay, isMetricKey, isMetricValue, utcDayStartSec } from '../lib/util';
 import {
   buildResults, countRecentByCreator, createPoll, getOptionsByQuestionIds, getPoll, getQuestions,
-  hasResponded, insertEvent, listForAppFeed, recordAppActivity, respondToPoll,
+  hasResponded, insertEvent, listForAppFeed, recordAppActivity, recordAppFeedRequest, respondToPoll,
   type AppActivityCounts,
 } from '../lib/db';
+import { classifyAppFeedBucket, detectAppOs, isAppFeedClient } from '../lib/app-metrics';
 import { ensureVid, voterHash } from '../lib/identity';
 import { challengeError } from '../lib/turnstile';
 import { validateAnswers } from '../lib/validate';
@@ -271,12 +272,6 @@ api.post('/api/public/polls', async (c) => {
   }
 });
 
-function detectAppOs(channel: string): string {
-  if (channel === 'appstore' || channel === 'ipa') return 'iOS';
-  if (channel === 'apk' || channel === 'googleplay') return 'Android';
-  return 'Other';
-}
-
 function parseAppActivity(id: string | undefined, codes: string | undefined) {
   if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) || !codes) {
     return;
@@ -300,7 +295,9 @@ function parseAppActivity(id: string | undefined, codes: string | undefined) {
   return { id, days };
 }
 
-// 新版 App 随投票发现请求提交匿名活动批次，旧版仍可拉取问卷。
+// App 问卷发现接口：同时支持两种统计模式（不落库任何 IP/UA 哈希）：
+// 1. 客户端匿名批次模式（携带 activity_id + activity_days）：原子入库日/周/月活跃并回执 activityAck，同时记入 legacy 请求桶。
+// 2. 零指纹纯渠道请求占比模式（无活动参数）：仅按已注册应用与渠道累加 clean 请求次数，供后台查看平台/渠道占比与商店锚点反推。
 api.get('/api/app/polls', async (c) => {
   const app = (c.req.query('app') ?? '').trim().toLowerCase();
   const channel = (c.req.query('channel') ?? '').trim().toLowerCase();
@@ -311,19 +308,51 @@ api.get('/api/app/polls', async (c) => {
   const offset = clampInt(c.req.query('offset'), 0, 100000, 0);
   const rows = await listForAppFeed(c.env.DB, app, channel, limit, offset);
   let activityAck: string | undefined;
+
   if (c.env.APP_METRICS_ENABLED === 'true' && app && offset === 0) {
-    const batch = parseAppActivity(c.req.query('activity_id'), c.req.query('activity_days'));
-    if (batch) {
-      try {
-        const allowed = !c.env.RL || (await c.env.RL.limit({
-          key: 'app-activity:' + (c.req.header('CF-Connecting-IP') ?? 'unknown'),
-        })).success;
-        if (allowed && await recordAppActivity(c.env.DB, { ...batch, app, channel, os: detectAppOs(channel) })) {
-          activityAck = batch.id;
+    const query = c.req.query();
+    const hasActivityParams = Boolean(query.activity_id || query.activity_days);
+    const batch = hasActivityParams ? parseAppActivity(query.activity_id, query.activity_days) : undefined;
+    const isAppClient = isAppFeedClient(c.req.raw.headers);
+
+    if (batch || (!hasActivityParams && isAppClient)) {
+      let allowed = true;
+      if (c.env.RL) {
+        try {
+          allowed = (await c.env.RL.limit({
+            key: 'app-activity:' + (c.req.header('CF-Connecting-IP') ?? 'unknown'),
+          })).success;
+        } catch {
+          allowed = true;
         }
-      } catch {
-        // 问卷发现继续返回，客户端下次重试同一批次。
-        console.warn('VoxPop: app activity write failed');
+      }
+      if (allowed) {
+        const os = detectAppOs(channel);
+        const day = new Date(utcDayStartSec(0) * 1000).toISOString().slice(0, 10);
+        if (batch) {
+          let outcome: 'inserted' | 'duplicate' | false = false;
+          try {
+            outcome = await recordAppActivity(c.env.DB, { ...batch, app, channel, os });
+            if (outcome) activityAck = batch.id;
+          } catch {
+            // 问卷发现继续返回，客户端下次重试同一批次。
+            console.warn('VoxPop: app activity write failed');
+          }
+          if (outcome === 'inserted' && isAppClient) {
+            try {
+              await recordAppFeedRequest(c.env.DB, { day, app, channel, os, bucket: 'legacy' });
+            } catch {
+              console.warn('VoxPop: app feed hit write failed');
+            }
+          }
+        } else if (!hasActivityParams && isAppClient) {
+          try {
+            const bucket = classifyAppFeedBucket(query);
+            await recordAppFeedRequest(c.env.DB, { day, app, channel, os, bucket });
+          } catch {
+            console.warn('VoxPop: app feed hit write failed');
+          }
+        }
       }
     }
   }

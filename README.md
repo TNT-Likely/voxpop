@@ -96,6 +96,8 @@ npm run dev
 
 在问卷「设置」的统计维度白名单加入 `app,channel`，即可按参与链接识别已登记的应用和渠道。在「受众」查看各渠道的成功答卷数，以及保留期内的采样浏览量。未识别来源的答卷计入「来源未知」。
 
+将环境变量 `APP_METRICS_ENABLED` 设为 `"true"` 后，工作台 `/admin/apps` 会对发现接口请求按已注册应用与渠道做零指纹纯聚合计数，直观展示 `iOS : Android` 与各渠道比例，并支持可选录入商店真实活跃锚点反推 DAU / WAU / MAU，或切换查看客户端本地去重上报的匿名批次统计。
+
 ## 技术栈
 
 Cloudflare Workers、D1、可选的 Turnstile、Hono 和 TypeScript 服务端渲染。界面、图表与二维码资源随站点提供。

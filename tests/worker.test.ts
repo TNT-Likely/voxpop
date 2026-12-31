@@ -618,13 +618,19 @@ const feedPath = (channel: string, query = '', app = 'beecount') =>
   `/api/app/polls?app=${app}&channel=${channel}&${query}`;
 
 async function readAppActivity() {
-  const tables = ['app_metrics_daily', 'app_metrics_period', 'app_seen_daily', 'app_activity_receipts'];
+  const tables = ['app_feed_requests_daily', 'app_activity_anchors', 'app_metrics_daily', 'app_metrics_period', 'app_activity_receipts'];
   const results = await db.batch(tables.map(table => db.prepare(`SELECT * FROM ${table}`)));
   return results.map(result => result.results);
 }
 
-it('orders targeted polls first and serves legacy discovery without recording activity', async () => {
-  const before = await readAppActivity();
+it('orders targeted polls first, counts clean ratio hits, and keeps client-batch activity mode working in parallel', async () => {
+  await db.batch([
+    db.prepare('DELETE FROM app_feed_requests_daily'),
+    db.prepare('DELETE FROM app_activity_anchors'),
+    db.prepare('DELETE FROM app_metrics_daily'),
+    db.prepare('DELETE FROM app_metrics_period'),
+    db.prepare('DELETE FROM app_activity_receipts'),
+  ]);
   const targetedId = await createAdminPoll({
     title: 'iOS 收费调研', titleEn: 'iOS Pricing', apps: 'beecount', channels: 'appstore', visibility: 'unlisted',
   });
@@ -632,27 +638,56 @@ it('orders targeted polls first and serves legacy discovery without recording ac
     title: '通用体验打分', titleEn: 'Universal Rating', apps: 'beecount', channels: '', visibility: 'listed',
   });
 
-  for (const query of ['lang=zh', 'lang=zh&nd=1&nw=1&nm=1&opens=1']) {
-    const res = await fetchPage(feedPath('appstore', query), {
-      headers: { 'CF-Connecting-IP': '198.51.100.11', 'User-Agent': 'BeeCount/4.1 iOS' },
-    });
+  // Clean 4.3.0+ app request (zero-counter ratio mode)
+  const cleanRes = await fetchPage(feedPath('appstore', 'lang=zh'), {
+    headers: { 'CF-Connecting-IP': '198.51.100.11', 'User-Agent': 'Dart/3.6 (dart:io)' },
+  });
+  expect(cleanRes.status).toBe(200);
+  expect(cleanRes.headers.get('cache-control')).toBe('private, no-store');
+  const body = await cleanRes.json() as { polls: { id: string; embedUrl: string; targeted: boolean }[]; activityAck?: string };
+  expect(body.activityAck).toBeUndefined();
+  const idxTargeted = body.polls.findIndex(p => p.id === targetedId);
+  const idxUniversal = body.polls.findIndex(p => p.id === universalId);
+  expect(idxTargeted).toBeGreaterThanOrEqual(0);
+  expect(idxUniversal).toBeGreaterThan(idxTargeted);
+  expect(body.polls[idxTargeted].targeted).toBe(true);
+  expect(body.polls[idxUniversal].targeted).toBe(false);
+  const embedUrl = new URL(body.polls[idxTargeted].embedUrl);
+  expect(embedUrl.pathname).toBe('/embed/' + targetedId);
+  expect(embedUrl.searchParams.get('chrome')).toBe('app');
+  expect(embedUrl.searchParams.get('channel')).toBe('appstore');
+
+  // Client-batch mode (4.1.x–4.2.x or opted-in apps): records app_metrics_* + receipt + activityAck AND legacy feed hit
+  const batchId = randomUUID();
+  const batchRes = await fetchPage(feedPath('appstore', activityQuery(`${utcDay()}:3:111`, batchId)), {
+    headers: { 'User-Agent': 'Dart/3.5 (dart:io)' },
+  });
+  expect(batchRes.status).toBe(200);
+  expect(await batchRes.json()).toMatchObject({ activityAck: batchId });
+
+  // Older nd/opens query goes to legacy feed bucket without client-batch write
+  const olderRes = await fetchPage(feedPath('apk', 'lang=zh&nd=1&nw=1&nm=1&opens=1'), {
+    headers: { 'User-Agent': 'Dart/3.5 (dart:io)' },
+  });
+  expect(olderRes.status).toBe(200);
+  expect((await olderRes.json() as { activityAck?: string }).activityAck).toBeUndefined();
+
+  // Browser navigation, bots, unregistered tags and offset>0 must NOT be counted
+  for (const [path, headers] of [
+    [feedPath('appstore', 'lang=zh'), { 'Sec-Fetch-Mode': 'navigate', 'User-Agent': 'Mozilla/5.0 Safari/605.1.15' }],
+    [feedPath('appstore', 'lang=zh'), { 'User-Agent': 'curl/8.7.1' }],
+    [feedPath('appstore', 'lang=zh&offset=10'), { 'User-Agent': 'Dart/3.6 (dart:io)' }],
+    [feedPath('unknown_channel', 'lang=zh'), { 'User-Agent': 'Dart/3.6 (dart:io)' }],
+    [feedPath('apk', 'lang=zh', 'unregistered_app'), { 'User-Agent': 'Dart/3.6 (dart:io)' }],
+  ] as const) {
+    const res = await fetchPage(path, { headers });
     expect(res.status).toBe(200);
-    expect(res.headers.get('cache-control')).toBe('private, no-store');
-    const body = await res.json() as { polls: { id: string; embedUrl: string; targeted: boolean }[]; activityAck?: string };
-    expect(body.activityAck).toBeUndefined();
-    const idxTargeted = body.polls.findIndex(p => p.id === targetedId);
-    const idxUniversal = body.polls.findIndex(p => p.id === universalId);
-    expect(idxTargeted).toBeGreaterThanOrEqual(0);
-    expect(idxUniversal).toBeGreaterThan(idxTargeted);
-    expect(body.polls[idxTargeted].targeted).toBe(true);
-    expect(body.polls[idxUniversal].targeted).toBe(false);
-    const embedUrl = new URL(body.polls[idxTargeted].embedUrl);
-    expect(embedUrl.pathname).toBe('/embed/' + targetedId);
-    expect(embedUrl.searchParams.get('chrome')).toBe('app');
-    expect(embedUrl.searchParams.get('channel')).toBe('appstore');
   }
 
-  const apkRes = await fetchPage(feedPath('apk', 'lang=zh'));
+  // Clean APK discovery returns only universal poll and records clean APK hit
+  const apkRes = await fetchPage(feedPath('apk', 'lang=zh'), {
+    headers: { 'User-Agent': 'Dart/3.6 (dart:io)' },
+  });
   expect(apkRes.status).toBe(200);
   const apkBody = await apkRes.json() as { polls: { id: string }[] };
   expect(apkBody.polls.map(p => p.id)).not.toContain(targetedId);
@@ -662,7 +697,20 @@ it('orders targeted polls first and serves legacy discovery without recording ac
   expect(embedHtml).not.toContain('embed-display');
   expect(embedHtml).not.toContain('page-tail');
   expect(embedHtml).not.toContain('/share');
-  expect(await readAppActivity()).toEqual(before);
+
+  const [hits, , clientDaily, clientPeriod, receipts] = await readAppActivity();
+  expect(hits).toEqual([
+    { day: utcDay(), app: 'beecount', channel: 'apk', os: 'Android', bucket: 'clean', hits: 1 },
+    { day: utcDay(), app: 'beecount', channel: 'apk', os: 'Android', bucket: 'legacy', hits: 1 },
+    { day: utcDay(), app: 'beecount', channel: 'appstore', os: 'iOS', bucket: 'clean', hits: 1 },
+    { day: utcDay(), app: 'beecount', channel: 'appstore', os: 'iOS', bucket: 'legacy', hits: 1 },
+  ]);
+  expect(clientDaily).toEqual([
+    { day: utcDay(), app: 'beecount', channel: 'appstore', os: 'iOS', requests: 1, est_dau: 1, opens: 3 },
+  ]);
+  expect(clientPeriod).toHaveLength(2);
+  expect(receipts).toMatchObject([{ batch_id: batchId }]);
+  expect(await db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='app_seen_daily'").first()).toBeNull();
 });
 
 it('allows transparent app embeds while preserving the form and standard pages', async () => {
@@ -690,25 +738,44 @@ it('allows transparent app embeds while preserving the form and standard pages',
   expect(transparent.questions).toEqual(opaque.questions);
 });
 
-it('returns the app poll feed without writing activity when metrics are disabled', async () => {
+it('returns the app poll feed without writing metrics when disabled, rate-limited, or D1 write fails', async () => {
   const pollId = await createAdminPoll({ apps: 'beecount', channels: 'appstore' });
   const before = await readAppActivity();
   const env = { DB: db, ADMIN_KEY: password, SERVER_SALT: 'local-regression-salt', APP_METRICS_ENABLED: 'false' };
-  const feed = origin + feedPath('appstore', activityQuery(`${utcDay()}:1:111`));
-  const response = await api.fetch(new Request(feed), env);
+  const feed = origin + feedPath('appstore', 'lang=zh');
+  const response = await api.fetch(new Request(feed, { headers: { 'User-Agent': 'Dart/3.6 (dart:io)' } }), env);
   expect(response.status).toBe(200);
-  const body = await response.json() as { polls: { id: string }[]; activityAck?: string };
+  const body = await response.json() as { polls: { id: string }[] };
   expect(body.polls.map(poll => poll.id)).toContain(pollId);
-  expect(body.activityAck).toBeUndefined();
-  const limited = await api.fetch(new Request(feed), {
+
+  const limited = await api.fetch(new Request(feed, { headers: { 'User-Agent': 'Dart/3.6 (dart:io)' } }), {
     ...env, APP_METRICS_ENABLED: 'true', RL: { limit: async () => ({ success: false }) },
   });
   expect(limited.status).toBe(200);
-  expect(await limited.json()).not.toHaveProperty('activityAck');
+  expect(await readAppActivity()).toEqual(before);
+
+  // Synthetic write failure on feed hits still returns the poll feed cleanly
+  await db.prepare(
+    `CREATE TRIGGER reject_feed_hit_test BEFORE INSERT ON app_feed_requests_daily
+     BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`
+  ).run();
+  try {
+    const failed = await fetchPage(feedPath('ipa', 'lang=zh'), { headers: { 'User-Agent': 'Dart/3.6 (dart:io)' } });
+    expect(failed.status).toBe(200);
+    expect((await failed.json() as { polls: unknown[] }).polls).toEqual(expect.any(Array));
+  } finally {
+    await db.prepare('DROP TRIGGER reject_feed_hit_test').run();
+  }
   expect(await readAppActivity()).toEqual(before);
 });
 
-it('retries a failed activity transaction without losing the poll feed or double counting', async () => {
+it('retries a failed client-batch activity transaction without losing the poll feed or double counting', async () => {
+  await db.batch([
+    db.prepare('DELETE FROM app_feed_requests_daily'),
+    db.prepare('DELETE FROM app_metrics_daily'),
+    db.prepare('DELETE FROM app_metrics_period'),
+    db.prepare('DELETE FROM app_activity_receipts'),
+  ]);
   const before = await readAppActivity();
   const id = randomUUID();
   const path = feedPath('appstore', activityQuery(`${utcDay()}:2:111`, id));
@@ -727,20 +794,20 @@ it('retries a failed activity transaction without losing the poll feed or double
     await db.prepare('DROP TRIGGER reject_activity_test').run();
   }
 
-  for (const response of await Promise.all([fetchPage(path), fetchPage(path)])) {
+  for (const response of await Promise.all([fetchPage(path, { headers: { 'User-Agent': 'Dart/3.5 (dart:io)' } }), fetchPage(path, { headers: { 'User-Agent': 'Dart/3.5 (dart:io)' } })])) {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ activityAck: id });
   }
-  const [daily, periods, seen, receipts] = await readAppActivity();
+  const [feedHits, , daily, periods, receipts] = await readAppActivity();
+  expect(feedHits).toMatchObject([{ bucket: 'legacy', hits: 1 }]);
   expect(daily).toMatchObject([{ requests: 1, est_dau: 1, opens: 2 }]);
   expect(periods).toMatchObject([
     { requests: 1, active: 1, opens: 2 },
     { requests: 1, active: 1, opens: 2 },
   ]);
-  expect(seen).toEqual([]);
   expect(receipts).toMatchObject([{ batch_id: id }]);
 
-  for (const path of [
+  for (const badPath of [
     feedPath('appstore', activityQuery(`${utcDay()}:3:111`, id)),
     feedPath('appstore', activityQuery(`${utcDay()}:101:111`)),
     feedPath('appstore', activityQuery(`${utcDay()}:2:111,${utcDay()}:2:000`)),
@@ -749,15 +816,18 @@ it('retries a failed activity transaction without losing the poll feed or double
     feedPath('unknown', activityQuery(`${utcDay()}:3:111`)),
     feedPath('apk', activityQuery(`${utcDay()}:3:111`), 'unregistered'),
   ]) {
-    const response = await fetchPage(path);
+    const response = await fetchPage(badPath);
     expect(response.status).toBe(200);
     expect(await response.json()).not.toHaveProperty('activityAck');
   }
-  expect(await readAppActivity()).toEqual([daily, periods, seen, receipts]);
+  const [, , dailyAfter, periodsAfter, receiptsAfter] = await readAppActivity();
+  expect([dailyAfter, periodsAfter, receiptsAfter]).toEqual([daily, periods, receipts]);
 });
 
-it('aggregates daily, weekly and monthly activity from offline and current days', async () => {
+it('serves both client-counted activity mode and channel-ratio anchor mode on /admin/apps with CSV exports', async () => {
   await db.batch([
+    db.prepare('DELETE FROM app_feed_requests_daily'),
+    db.prepare('DELETE FROM app_activity_anchors'),
     db.prepare('DELETE FROM app_metrics_daily'),
     db.prepare('DELETE FROM app_metrics_period'),
     db.prepare('DELETE FROM app_activity_receipts'),
@@ -769,71 +839,147 @@ it('aggregates daily, weekly and monthly activity from offline and current days'
   const sameWeek = isoWeekKey(yesterday) === isoWeekKey(today);
   const sameMonth = yesterday.slice(0, 7) === today.slice(0, 7);
 
-  // Backfilled day carries its own activity flags. An expired day is ignored.
+  // 1. Client-counted mode: offline backfill + current day + period preservation
   const id = randomUUID();
   const res1 = await fetchPage(feedPath('appstore', activityQuery(
     `${tooOld}:9:111,${yesterday}:4:111,${today}:3:1${Number(!sameWeek)}${Number(!sameMonth)}`, id,
   )));
   expect(res1.status).toBe(200);
   expect(await res1.json()).toMatchObject({ activityAck: id });
-
   expect((await fetchPage(feedPath('appstore', activityQuery(`${today}:2:000`)))).status).toBe(200);
   expect((await fetchPage(feedPath('apk', activityQuery(`${today}:5:111`)))).status).toBe(200);
 
-  const daily = (await db.prepare(
+  const clientDaily = (await db.prepare(
     'SELECT day, channel, os, requests, est_dau, opens FROM app_metrics_daily ORDER BY day, channel'
   ).all()).results;
-  expect(daily).toEqual([
+  expect(clientDaily).toEqual([
     { day: yesterday, channel: 'appstore', os: 'iOS', requests: 0, est_dau: 1, opens: 4 },
     { day: today, channel: 'apk', os: 'Android', requests: 1, est_dau: 1, opens: 5 },
     { day: today, channel: 'appstore', os: 'iOS', requests: 2, est_dau: 1, opens: 5 },
   ]);
 
-  for (const [granularity, current, previous] of [
-    ['month', today.slice(0, 7), yesterday.slice(0, 7)],
-    ['week', isoWeekKey(today), isoWeekKey(yesterday)],
-  ]) {
-    const periods = (await db.prepare(
-      'SELECT period, channel, active, opens, requests FROM app_metrics_period WHERE granularity=? ORDER BY period, channel'
-    ).bind(granularity).all()).results;
-    expect(periods).toEqual([
-      ...(previous === current ? [] : [{ period: previous, channel: 'appstore', active: 1, opens: 4, requests: 0 }]),
-      { period: current, channel: 'apk', active: 1, opens: 5, requests: 1 },
-      { period: current, channel: 'appstore', active: 1, opens: previous === current ? 9 : 5, requests: 2 },
-    ]);
-  }
-  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_seen_daily').first('n')).toBe(0);
-  expect((await fetchPage('/admin/apps')).status).toBe(302);
+  // Client-counted mode dashboard & CSV
+  const activityHtml = await (await fetchPage('/admin/apps?mode=activity&app=beecount&os=iOS&days=30&lang=zh', asAdmin())).text();
+  expect(activityHtml).toContain('应用活度与使用报表');
+  expect(activityHtml).toContain('渠道占比与反推');
+  expect(activityHtml).toContain('月活走势（MAU · 近 6 个月）');
+  expect(activityHtml).toContain('周活走势（WAU · 近 8 周）');
 
-  // Cron cleans only old retry receipts and legacy hashes, leaving day/period totals available.
+  const activityCsvRes = await fetchPage('/admin/apps/export?mode=activity&app=beecount&os=iOS&days=7&lang=en', asAdmin());
+  expect(activityCsvRes.status).toBe(200);
+  const activityCsv = await activityCsvRes.text();
+  expect(activityCsv).toContain('Date (UTC),App,Platform,Channel,DAU,Opens,Opens/DAU,Requests');
+  expect(activityCsv).toContain(`${today},beecount,iOS,appstore,1,5,5.0,2`);
+  expect(activityCsv).toContain(`${yesterday},beecount,iOS,appstore,1,4,4.0,0`);
+  expect(activityCsv).not.toContain(',apk,');
+
+  // 2. Ratio + anchor mode: seed completed yesterday clean hits (appstore 200, ipa 20, apk 300, googleplay 80) + legacy 500
+  await db.prepare('DELETE FROM app_feed_requests_daily').run();
   await db.batch([
-    db.prepare("INSERT INTO app_activity_receipts VALUES ('2020-01-01', 'expired', 'fingerprint')"),
-    db.prepare("INSERT INTO app_seen_daily VALUES ('2020-01-01', 'beecount', 'apk', 'Android', 'oldhash')"),
+    db.prepare("INSERT INTO app_feed_requests_daily VALUES (?, 'beecount', 'appstore', 'iOS', 'clean', 200)").bind(yesterday),
+    db.prepare("INSERT INTO app_feed_requests_daily VALUES (?, 'beecount', 'ipa', 'iOS', 'clean', 20)").bind(yesterday),
+    db.prepare("INSERT INTO app_feed_requests_daily VALUES (?, 'beecount', 'apk', 'Android', 'clean', 300)").bind(yesterday),
+    db.prepare("INSERT INTO app_feed_requests_daily VALUES (?, 'beecount', 'googleplay', 'Android', 'clean', 80)").bind(yesterday),
+    db.prepare("INSERT INTO app_feed_requests_daily VALUES (?, 'beecount', 'apk', 'Android', 'legacy', 500)").bind(yesterday),
+    db.prepare("INSERT INTO app_feed_requests_daily VALUES (?, 'beecount', 'appstore', 'iOS', 'clean', 50)").bind(today),
+    db.prepare("INSERT INTO app_feed_requests_daily VALUES (?, 'beecount', 'apk', 'Android', 'clean', 75)").bind(today),
   ]);
-  const cronRes = await post('/admin/cron/run', {}, adminCookie);
-  expect(cronRes.status).toBe(200);
-  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_seen_daily').first('n')).toBe(0);
-  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_activity_receipts').first('n')).toBe(3);
-  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_metrics_daily').first('n')).toBe(3);
 
-  // Dashboard filters by OS & channel and renders WAU/MAU/opens sections
-  const iosHtml = await (await fetchPage('/admin/apps?app=beecount&os=iOS&days=30&lang=zh', asAdmin())).text();
-  expect(iosHtml).toContain('月活走势（MAU · 近 6 个月）');
-  expect(iosHtml).toContain('周活走势（WAU · 近 8 周）');
-  expect(iosHtml).toContain('导出 CSV ↓');
+  expect((await fetchPage('/admin/apps')).status).toBe(302);
+  expect((await fetchPage('/admin/apps/anchor', {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin },
+    body: new URLSearchParams({ app: 'beecount', iosDau: '31' }).toString(),
+  })).status).toBe(401);
 
-  // CSV export requires auth and returns filtered rows
+  // Even without anchor, default ratio mode shows platform split %, Android/iOS ratio, and Total/AppStore multiplier
+  const uncalibratedHtml = await (await fetchPage('/admin/apps?app=beecount&days=7&lang=zh', asAdmin())).text();
+  expect(uncalibratedHtml).toContain('应用统计与渠道占比');
+  expect(uncalibratedHtml).toContain('客户端匿名计数');
+  expect(uncalibratedHtml).toContain('iOS 37.2% : Android 62.8%'); // 270 / 725 = 37.2%, 455 / 725 = 62.8%
+  expect(uncalibratedHtml).toContain('全渠道 ≈ 2.90× App Store'); // 725 / 250 = 2.90x
+  expect(uncalibratedHtml).toContain('每日 iOS : Android 比例走势');
+
+  const postAnchor = (fields: Record<string, string>) => fetchPage('/admin/apps/anchor', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin, cookie: adminCookie },
+    body: new URLSearchParams(fields).toString(),
+  });
+
+  // Invalid anchor rejected cleanly
+  const bad = await postAnchor({ app: 'beecount', iosOptInPct: '120', iosDau: '31' });
+  expect(bad.status).toBe(303);
+  expect(bad.headers.get('location')).toContain('notice=invalid_anchor');
+
+  // Save single iOS anchor (Opt-in 31%, DAU 31 -> full 100; WAU 93 -> full 300; MAU 155 -> full 500)
+  const savedSingle = await postAnchor({
+    app: 'beecount',
+    iosChannel: 'appstore',
+    androidChannel: 'googleplay',
+    iosOptInPct: '31',
+    iosDau: '31',
+    iosWau: '93',
+    iosMau: '155',
+    note: 'ASC Dec 2026',
+  });
+  expect(savedSingle.status).toBe(303);
+  expect(savedSingle.headers.get('location')).toContain('notice=anchor_saved');
+
+  const zhHtml = await (await fetchPage('/admin/apps?app=beecount&days=7&lang=zh', asAdmin())).text();
+  expect(zhHtml).toContain('黏性 DAU/MAU 20%');
+  expect(zhHtml).toContain('隔离计数端 500');
+
+  // Filtered Android view retains app-level calibration (Android DAU = 190)
+  const andHtml = await (await fetchPage('/admin/apps?app=beecount&os=Android&days=7&lang=en', asAdmin())).text();
+  expect(andHtml).toContain('Est. avg DAU');
+  expect(andHtml).toContain('>190 ');
+
+  // Dual anchor calibration adds Google Play DAU=50 -> Android lambda 1.60x, dual total 348, confidence band 300–348
+  const savedDual = await postAnchor({
+    app: 'beecount',
+    iosChannel: 'appstore',
+    androidChannel: 'googleplay',
+    iosOptInPct: '31',
+    iosDau: '31',
+    androidDau: '50',
+  });
+  expect(savedDual.status).toBe(303);
+  const dualHtml = await (await fetchPage('/admin/apps?app=beecount&days=7&lang=zh', asAdmin())).text();
+  expect(dualHtml).toContain('双锚点交叉校验');
+  expect(dualHtml).toContain('300～348');
+
+  // Bucket=all displays mixed-throttle notice
+  const allBucketHtml = await (await fetchPage('/admin/apps?app=beecount&days=7&bucket=all&lang=zh', asAdmin())).text();
+  expect(allBucketHtml).toContain('不同版本升级速度差异');
+
+  // Ratio CSV export requires auth and includes Daily Share %, clean hits, legacy hits, and calibrated DAU
   expect((await fetchPage('/admin/apps/export')).status).toBe(401);
-  const csvRes = await fetchPage('/admin/apps/export?app=beecount&os=iOS&days=7&lang=en', asAdmin());
+  const csvRes = await fetchPage('/admin/apps/export?app=beecount&days=7&lang=en', asAdmin());
   expect(csvRes.status).toBe(200);
   const csvText = await csvRes.text();
-  expect(csvText).toContain('Date (UTC),App,Platform,Channel,DAU,Opens,Opens/DAU,Requests');
-  expect(csvText).toContain(`${today},beecount,iOS,appstore,1,5,5.0,2`);
-  expect(csvText).toContain(`${yesterday},beecount,iOS,appstore,1,4,4.0,0`);
-  expect(csvText).not.toContain(',apk,');
+  expect(csvText).toContain('Date (UTC),App,Platform,Channel,Clean Requests,Daily Share %,Legacy Requests,Estimated DAU');
+  expect(csvText).toContain(`${yesterday},beecount,iOS,appstore,200,33.3,0,100`);
+  expect(csvText).toContain(`${yesterday},beecount,Android,googleplay,80,13.3,0,50`);
+  expect(csvText).toContain(`${yesterday},beecount,Android,apk,300,50.0,500,188`);
+
+  // Cron cleans expired receipts without error (app_seen_daily is dropped)
+  await db.prepare("INSERT INTO app_activity_receipts VALUES ('2020-01-01', 'expired', 'fp')").run();
+  const cronRes = await post('/admin/cron/run', {}, adminCookie);
+  expect(cronRes.status).toBe(200);
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_activity_receipts').first('n')).toBe(3);
+
+  // Clear anchor removes stored config
+  const cleared = await postAnchor({ app: 'beecount', action: 'clear' });
+  expect(cleared.status).toBe(303);
+  expect(cleared.headers.get('location')).toContain('notice=anchor_cleared');
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM app_activity_anchors').first('n')).toBe(0);
 });
 
-it('preserves period activity for valid days when a retry crosses the offline cutoff', async () => {
+it('preserves period activity for valid days when a client-batch retry crosses the offline cutoff', async () => {
+  await db.batch([
+    db.prepare('DELETE FROM app_metrics_daily'),
+    db.prepare('DELETE FROM app_metrics_period'),
+    db.prepare('DELETE FROM app_activity_receipts'),
+  ]);
   const expired = utcDay(-8);
   const valid = utcDay(-7);
   const id = randomUUID();

@@ -3,6 +3,10 @@ import { parsePollInput } from '../src/lib/parse';
 import { validateAnswers } from '../src/lib/validate';
 import { cleanDim, clampInt, fmtDate, isClosed, parseOptionLines } from '../src/lib/util';
 import { voterHash } from '../src/lib/identity';
+import {
+  buildAppRatioReport, classifyAppFeedBucket, computePeriodCalibration, detectAppOs, isAppFeedClient,
+  type AppActivityAnchor, type AppFeedDailyRow,
+} from '../src/lib/app-metrics';
 import type { Env, OptionRow, PollRow, QuestionRow } from '../src/types';
 
 // ---------- parseOptionLines ----------
@@ -243,5 +247,195 @@ describe('voterHash', () => {
   it('不同问卷哈希不同', async () => {
     const a = await voterHash(env, poll, 'vid-1', '1.2.3.4', 'UA');
     expect(a).not.toBe(await voterHash(env, { ...poll, id: 'p2' }, 'vid-1', '1.2.3.4', 'UA'));
+  });
+});
+
+// ---------- 应用渠道请求过滤与锚点活跃反推 ----------
+
+describe('app-metrics', () => {
+  it('区分 App 客户端与浏览器/爬虫探测，并按旧版参数分桶', () => {
+    expect(isAppFeedClient(new Headers({ 'user-agent': 'Dart/3.6 (dart:io)' }))).toBe(true);
+    expect(isAppFeedClient(new Headers({ 'user-agent': 'BeeCount/4.3 CFNetwork/1496 Darwin/23.5' }))).toBe(true);
+    expect(isAppFeedClient(new Headers({ 'user-agent': 'okhttp/4.12.0' }))).toBe(true);
+    expect(isAppFeedClient(new Headers())).toBe(true);
+
+    expect(isAppFeedClient(new Headers({ 'sec-fetch-mode': 'navigate', 'user-agent': 'Dart/3.6' }))).toBe(false);
+    expect(isAppFeedClient(new Headers({ 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/605.1.15' }))).toBe(false);
+    expect(isAppFeedClient(new Headers({ 'user-agent': 'curl/8.7.1' }))).toBe(false);
+    expect(isAppFeedClient(new Headers({ 'user-agent': 'Googlebot/2.1' }))).toBe(false);
+    expect(isAppFeedClient(new Headers({ purpose: 'prefetch' }))).toBe(false);
+
+    expect(classifyAppFeedBucket({ app: 'beecount', channel: 'appstore', lang: 'zh' })).toBe('clean');
+    expect(classifyAppFeedBucket({ activity_id: '11111111-1111-4111-8111-111111111111' })).toBe('legacy');
+    expect(classifyAppFeedBucket({ activity_days: '2026-12-30:1:111' })).toBe('legacy');
+    expect(classifyAppFeedBucket({ nd: '1', opens: '1' })).toBe('legacy');
+
+    expect(detectAppOs('appstore')).toBe('iOS');
+    expect(detectAppOs('ipa')).toBe('iOS');
+    expect(detectAppOs('apk')).toBe('Android');
+    expect(detectAppOs('googleplay')).toBe('Android');
+    expect(detectAppOs('custom')).toBe('Other');
+  });
+
+  const makeAnchor = (over: Partial<AppActivityAnchor> = {}): AppActivityAnchor => ({
+    app: 'beecount',
+    iosChannel: 'appstore',
+    androidChannel: 'googleplay',
+    iosOptInPct: 31,
+    iosDau: 31,
+    iosWau: 0,
+    iosMau: 0,
+    androidDau: 0,
+    androidWau: 0,
+    androidMau: 0,
+    note: '',
+    updatedAt: 1700000000,
+    ...over,
+  });
+
+  const sampleRows: AppFeedDailyRow[] = [
+    // Completed days (2026-12-28 & 2026-12-29): avg/day => appstore 200, ipa 20, apk 300, googleplay 80
+    { day: '2026-12-28', app: 'beecount', channel: 'appstore', os: 'iOS', bucket: 'clean', hits: 180 },
+    { day: '2026-12-28', app: 'beecount', channel: 'ipa', os: 'iOS', bucket: 'clean', hits: 20 },
+    { day: '2026-12-28', app: 'beecount', channel: 'apk', os: 'Android', bucket: 'clean', hits: 300 },
+    { day: '2026-12-28', app: 'beecount', channel: 'googleplay', os: 'Android', bucket: 'clean', hits: 80 },
+    { day: '2026-12-29', app: 'beecount', channel: 'appstore', os: 'iOS', bucket: 'clean', hits: 220 },
+    { day: '2026-12-29', app: 'beecount', channel: 'ipa', os: 'iOS', bucket: 'clean', hits: 20 },
+    { day: '2026-12-29', app: 'beecount', channel: 'apk', os: 'Android', bucket: 'clean', hits: 300 },
+    { day: '2026-12-29', app: 'beecount', channel: 'googleplay', os: 'Android', bucket: 'clean', hits: 80 },
+    // Partial today (should not distort completed-day lambda)
+    { day: '2026-12-30', app: 'beecount', channel: 'appstore', os: 'iOS', bucket: 'clean', hits: 40 },
+    { day: '2026-12-30', app: 'beecount', channel: 'apk', os: 'Android', bucket: 'clean', hits: 60 },
+    // Legacy 30m hits should be isolated in clean mode
+    { day: '2026-12-29', app: 'beecount', channel: 'apk', os: 'Android', bucket: 'legacy', hits: 999 },
+  ];
+
+  it('单锚点按 Opt-in 还原全量 iOS 活跃并按已完成自然日反推全渠道 DAU', () => {
+    const cal = computePeriodCalibration({
+      allAppRows: sampleRows.filter(r => r.bucket === 'clean'),
+      startDay: '2026-12-24',
+      todayDay: '2026-12-30',
+      periodDays: 1,
+      anchor: makeAnchor(),
+      iosReported: 31,
+      androidReported: 0,
+    });
+    expect(cal.mode).toBe('ios');
+    expect(cal.refDays).toBe(2);
+    expect(cal.fullIosAnchor).toBe(100);
+    expect(cal.lambdaIos).toBeCloseTo(2.0, 6);
+    expect(cal.appTotal).toBe(300); // 100 + 10 + 150 + 40
+    expect(cal.scopedIos).toBe(110);
+    expect(cal.scopedAndroid).toBe(190);
+    expect(cal.range).toBeNull();
+  });
+
+  it('双锚点独立标定 Android 请求系数并输出交叉校验区间', () => {
+    const cal = computePeriodCalibration({
+      allAppRows: sampleRows.filter(r => r.bucket === 'clean'),
+      startDay: '2026-12-24',
+      todayDay: '2026-12-30',
+      periodDays: 1,
+      anchor: makeAnchor({ androidDau: 50 }),
+      iosReported: 31,
+      androidReported: 50,
+    });
+    expect(cal.mode).toBe('dual');
+    expect(cal.lambdaIos).toBeCloseTo(2.0, 6);
+    expect(cal.lambdaAndroid).toBeCloseTo(1.6, 6); // 80 / 50
+    // iOS: 100 + 10 = 110; Android: (300 + 80) / 1.6 = 237.5 -> 238; total = 348
+    expect(cal.appTotal).toBe(348);
+    expect(cal.singleAnchorAppTotal).toBe(300);
+    expect(cal.range).toEqual([300, 348]);
+    expect(cal.scopedAndroid).toBe(238);
+  });
+
+  it('筛选单个平台/渠道时仍沿用全应用标定系数，并计算平台占比、相对主锚点倍数与 WAU/MAU', () => {
+    const report = buildAppRatioReport({
+      allRows: sampleRows,
+      days: 7,
+      startSec: Date.parse('2026-12-24T00:00:00Z') / 1000,
+      startDay: '2026-12-24',
+      prevStartDay: '2026-12-17',
+      todayDay: '2026-12-30',
+      yesterdayDay: '2026-12-29',
+      rolling7Start: '2026-12-24',
+      rolling30Start: '2026-12-01',
+      wauAnchorStart: '2026-12-23',
+      mauAnchorStart: '2026-11-30',
+      weekKeys: ['2026-W52', '2026-W53'],
+      monthKeys: ['2026-11', '2026-12'],
+      bucket: 'clean',
+      osFilter: 'Android',
+      channelFilter: '',
+      anchor: makeAnchor({ iosWau: 93, iosMau: 155 }), // full WAU=300, MAU=500
+      pollStats: [],
+    });
+    // Full app clean hits in window: iOS 480 (appstore 440, ipa 40) + Android 820 (apk 660, gp 160) = 1300
+    expect(report.windowShare).toMatchObject({
+      totalHits: 1300,
+      iosHits: 480,
+      androidHits: 820,
+      iosPct: 36.9,
+      androidPct: 63.1,
+      androidToIosRatio: 1.71,
+      anchorChannel: 'appstore',
+      anchorHits: 440,
+      totalToAnchorMultiplier: 2.95,
+    });
+    // Full app DAU = 300 (Android 190); full app MAU = 500 * (600/200) = 1500 (Android 500 * 380/200 = 950)
+    expect(report.dauCalibration.scopedTotal).toBe(190);
+    expect(report.wauCalibration.scopedTotal).toBe(570); // 300 * (380/200)
+    expect(report.mauCalibration.scopedTotal).toBe(950); // 500 * (380/200)
+    expect(report.stickinessPct).toBe(20); // 190 / 950
+    expect(report.legacyHits).toBe(999);
+    const apk = report.channelBreakdown.find(c => c.key === 'apk');
+    expect(apk).toMatchObject({
+      sharePct: 80.5, // 660 / 820 within Android filter
+      multiplierVsAnchor: 1.5, // 660 / 440 relative to appstore anchor
+      estDau: 150,
+      estWau: 450,
+      estMau: 750,
+    });
+    const dec29 = report.days.find(d => d.day === '2026-12-29');
+    expect(dec29).toMatchObject({
+      androidHits: 380,
+      anchorHits: 220,
+      totalToAnchorMultiplier: 1.73,
+    });
+    // Completed-day average hits (380/d) should not be dragged down by partial today (60)
+    expect(report.avgDailyHits).toBe(380);
+    // Monthly series scales observed completed days to 30-day MAU basis (matching mauCalibration.scopedTotal = 950)
+    const decMonth = report.monthlySeries.find(m => m.period === '2026-12');
+    expect(decMonth?.estActive).toBe(950);
+    const curWeek = report.weeklySeries.find(w => w.period === '2026-W53');
+    expect(curWeek?.estActive).toBe(570);
+  });
+
+  it('支持仅 Android 锚点及锚点渠道暂无样本时的降级处理', () => {
+    const androidOnly = computePeriodCalibration({
+      allAppRows: sampleRows.filter(r => r.bucket === 'clean'),
+      startDay: '2026-12-24',
+      todayDay: '2026-12-30',
+      periodDays: 1,
+      anchor: makeAnchor({ iosDau: 0, androidDau: 40 }),
+      iosReported: 0,
+      androidReported: 40,
+    });
+    expect(androidOnly.mode).toBe('android');
+    expect(androidOnly.lambdaAndroid).toBeCloseTo(2.0, 6);
+    expect(androidOnly.appTotal).toBe(300);
+
+    const missing = computePeriodCalibration({
+      allAppRows: [],
+      startDay: '2026-12-24',
+      todayDay: '2026-12-30',
+      periodDays: 1,
+      anchor: makeAnchor(),
+      iosReported: 31,
+      androidReported: 0,
+    });
+    expect(missing.mode).toBe('none');
+    expect(missing.missingAnchorHits).toBe(true);
   });
 });

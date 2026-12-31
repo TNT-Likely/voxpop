@@ -330,15 +330,15 @@ api.get('/api/app/polls', async (c) => {
         const os = detectAppOs(channel);
         const day = new Date(utcDayStartSec(0) * 1000).toISOString().slice(0, 10);
         if (batch) {
+          let outcome: 'inserted' | 'duplicate' | false = false;
           try {
-            if (await recordAppActivity(c.env.DB, { ...batch, app, channel, os })) {
-              activityAck = batch.id;
-            }
+            outcome = await recordAppActivity(c.env.DB, { ...batch, app, channel, os });
+            if (outcome) activityAck = batch.id;
           } catch {
             // 问卷发现继续返回，客户端下次重试同一批次。
             console.warn('VoxPop: app activity write failed');
           }
-          if (activityAck && isAppClient) {
+          if (outcome === 'inserted' && isAppClient) {
             try {
               await recordAppFeedRequest(c.env.DB, { day, app, channel, os, bucket: 'legacy' });
             } catch {

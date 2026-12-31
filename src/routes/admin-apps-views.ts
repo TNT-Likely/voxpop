@@ -136,16 +136,16 @@ export function appRatioHtml(
   // Ratio Hero (Platform stacked bar + Channel stacked bar + 7d/30d stability strip)
   const platformBar = ws.totalHits > 0
     ? `<div class="share-bar" role="img" aria-label="iOS ${fmtPct(ws.iosPct)} / Android ${fmtPct(ws.androidPct)}">
-        ${ws.iosHits > 0 ? `<i class="seg-ios" style="width:${ws.iosPct}%" title="iOS ${fmtPct(ws.iosPct)} (${ws.iosHits.toLocaleString(loc)})"></i>` : ''}
-        ${ws.androidHits > 0 ? `<i class="seg-android" style="width:${ws.androidPct}%" title="Android ${fmtPct(ws.androidPct)} (${ws.androidHits.toLocaleString(loc)})"></i>` : ''}
-        ${ws.otherHits > 0 ? `<i class="seg-other" style="width:${ws.otherPct}%" title="${esc(l('其他', 'Other'))} ${fmtPct(ws.otherPct)} (${ws.otherHits.toLocaleString(loc)})"></i>` : ''}
+        ${ws.iosHits > 0 ? `<i class="seg-ios" style="flex:${ws.iosHits} 1 0%" title="iOS ${fmtPct(ws.iosPct)} (${ws.iosHits.toLocaleString(loc)})"></i>` : ''}
+        ${ws.androidHits > 0 ? `<i class="seg-android" style="flex:${ws.androidHits} 1 0%" title="Android ${fmtPct(ws.androidPct)} (${ws.androidHits.toLocaleString(loc)})"></i>` : ''}
+        ${ws.otherHits > 0 ? `<i class="seg-other" style="flex:${ws.otherHits} 1 0%" title="${esc(l('其他', 'Other'))} ${fmtPct(ws.otherPct)} (${ws.otherHits.toLocaleString(loc)})"></i>` : ''}
       </div>`
     : `<div class="share-bar share-bar-empty"></div>`;
 
   const channelBar = report.channelBreakdown.length > 0 && report.totalHits > 0
     ? `<div class="share-bar" role="img" aria-label="${esc(l('分发渠道占比条', 'Channel share bar'))}">
         ${report.channelBreakdown.filter(c => c.hits > 0).map(c =>
-          `<i class="${channelTone(c.key, c.os)}" style="width:${c.sharePct}%" title="${esc(chLabel(c.key))} ${c.sharePct.toFixed(1)}% (${c.hits.toLocaleString(loc)})"></i>`
+          `<i class="${channelTone(c.key, c.os)}" style="flex:${c.hits} 1 0%" title="${esc(chLabel(c.key))} ${c.sharePct.toFixed(1)}% (${c.hits.toLocaleString(loc)})"></i>`
         ).join('')}
       </div>
       <div class="share-legend">
@@ -350,6 +350,10 @@ export function appRatioHtml(
         <div class="pill-bar">${reg.apps.map(a => `<a class="btn small" href="${buildPath('/admin/apps', { app: a.slug })}">${esc(a.name)} →</a>`).join('')}</div>
       </section>`;
 
+  const osOptions: [string, string][] = [['', l('全部平台', 'All platforms')], ['iOS', 'iOS'], ['Android', 'Android']];
+  if (selectedOs === 'Other' || ws.otherHits > 0 || report.osBreakdown.some(x => x.key === 'Other')) {
+    osOptions.push(['Other', l('其他', 'Other')]);
+  }
   const hasFilter = !!(selectedApp || selectedOs || selectedChannel);
   const showBucketToggle = report.legacyHits > 0 || bucket === 'all';
 
@@ -366,7 +370,7 @@ export function appRatioHtml(
     ${notice(message, loc)}${modeHintHtml}
     <section class="panel"><form method="get" action="/admin/apps" class="ws-filter-form" data-auto-select>${hidden('lang', loc)}${days !== 7 ? hidden('days', String(days)) : ''}${bucket === 'all' ? hidden('bucket', 'all') : ''}
       ${field(l('应用', 'App'), select('app', [['', l('全部已注册应用', 'All apps')], ...tagChoices(reg.apps)], selectedApp))}
-      ${field(l('平台', 'Platform'), select('os', [['', l('全部平台', 'All platforms')], ['iOS', 'iOS'], ['Android', 'Android']], selectedOs))}
+      ${field(l('平台', 'Platform'), select('os', osOptions, selectedOs))}
       ${field(l('分发渠道', 'Channel'), select('channel', [['', l('全部渠道', 'All channels')], ...tagChoices(reg.channels)], selectedChannel))}
       <button class="btn small ws-apply">${l('应用筛选', 'Apply')}</button>${hasFilter ? `<a class="text-btn" href="${buildPath('/admin/apps', { app: '', os: '', channel: '' })}">${l('重置', 'Reset')}</a>` : ''}</form>
       ${ratioHeroHtml}${kpiCards}${calibrationBandHtml}</section>
@@ -382,10 +386,7 @@ export function appRatioHtml(
           `${l('请求', 'Hits')} ${d.totalHits}`,
           hasDauCal ? `${l('估算 DAU', 'Est. DAU')} ${fmtNum(d.estDau)}` : '',
         ].filter(Boolean).join(' · ');
-        const iosH = d.iosPct ?? 0;
-        const andH = d.androidPct ?? 0;
-        const othH = d.totalHits > 0 ? Math.max(0, Math.round((100 - iosH - andH) * 10) / 10) : 0;
-        return `<div title="${esc(tip)}"${d.totalHits === 0 ? ' class="is-empty"' : ''}>${othH > 0 ? `<i class="seg-other" style="height:${othH}%"></i>` : ''}${andH > 0 ? `<i class="seg-android" style="height:${andH}%"></i>` : ''}${iosH > 0 ? `<i class="seg-ios" style="height:${iosH}%"></i>` : ''}</div>`;
+        return `<div title="${esc(tip)}"${d.totalHits === 0 ? ' class="is-empty"' : ''}>${d.otherHits > 0 ? `<i class="seg-other" style="flex:${d.otherHits} 1 0%"></i>` : ''}${d.androidHits > 0 ? `<i class="seg-android" style="flex:${d.androidHits} 1 0%"></i>` : ''}${d.iosHits > 0 ? `<i class="seg-ios" style="flex:${d.iosHits} 1 0%"></i>` : ''}</div>`;
       }).join('')}</div>
       ${report.days.length ? `<div class="trend-axis"><span>${date(report.days[0].day)}</span><span>${date(report.days[report.days.length - 1].day)}</span></div>` : ''}
       <details open><summary>${l('每日比例与明细表（UTC）', 'Daily ratio & volume table (UTC)')}</summary><div class="table-frame scroll"><table><thead><tr><th>${l('日期', 'Date')}</th><th>iOS %</th><th>Android %</th><th>${l(`总/${anchorChName}`, `Total/${anchorChName}`)}</th>${hasDauCal ? `<th>${l('估算 DAU', 'Est. DAU')}</th>` : ''}<th>${l('有效请求', 'Hits')}</th><th>iOS</th><th>Android</th></tr></thead><tbody>${dayRows}</tbody></table></div></details></section>
@@ -499,6 +500,10 @@ export function appClientActivityHtml(
     return `<tr><th scope="row">${esc(chLabel(x.key))}</th><td>${x.estDau.toLocaleString(loc)}</td><td>${share}</td><td>${x.opens.toLocaleString(loc)}</td><td>${fmtAvg(x.avgOpensPerUser)}</td><td>${(x.monthMau ?? 0).toLocaleString(loc)}</td></tr>`;
   }).join('');
 
+  const osOptions: [string, string][] = [['', l('全部平台', 'All platforms')], ['iOS', 'iOS'], ['Android', 'Android']];
+  if (selectedOs === 'Other' || report.osBreakdown.some(x => x.key === 'Other')) {
+    osOptions.push(['Other', l('其他', 'Other')]);
+  }
   const hasFilter = !!(selectedApp || selectedOs || selectedChannel);
   const emptyHint = report.totalOpens === 0 && report.totalRequests === 0 && report.hasRatioData
     ? `<p class="notice ws-notice">${l('当前窗口暂无客户端匿名批次上报记录，但检测到纯净发现接口请求数据。', 'No client-counted activity batches in this window, but clean channel ratio data is available.')} <a class="text-btn" href="${buildPath('/admin/apps', { mode: 'ratio' })}">${l('切换到渠道占比与反推模式', 'Switch to Channel ratios mode')} →</a></p>`
@@ -516,7 +521,7 @@ export function appClientActivityHtml(
     ${notice(message, loc)}${emptyHint}
     <section class="panel"><form method="get" action="/admin/apps" class="ws-filter-form" data-auto-select>${hidden('lang', loc)}${hidden('mode', 'activity')}${days !== 7 ? hidden('days', String(days)) : ''}
       ${field(l('应用', 'App'), select('app', [['', l('全部已注册应用', 'All apps')], ...tagChoices(reg.apps)], selectedApp))}
-      ${field(l('平台', 'Platform'), select('os', [['', l('全部平台', 'All platforms')], ['iOS', 'iOS'], ['Android', 'Android']], selectedOs))}
+      ${field(l('平台', 'Platform'), select('os', osOptions, selectedOs))}
       ${field(l('分发渠道', 'Channel'), select('channel', [['', l('全部渠道', 'All channels')], ...tagChoices(reg.channels)], selectedChannel))}
       <button class="btn small ws-apply">${l('应用筛选', 'Apply')}</button>${hasFilter ? `<a class="text-btn" href="${buildPath('/admin/apps', { app: '', os: '', channel: '' })}">${l('重置', 'Reset')}</a>` : ''}</form>
       <div class="kpi-grid">

@@ -794,11 +794,12 @@ it('retries a failed client-batch activity transaction without losing the poll f
     await db.prepare('DROP TRIGGER reject_activity_test').run();
   }
 
-  for (const response of await Promise.all([fetchPage(path), fetchPage(path)])) {
+  for (const response of await Promise.all([fetchPage(path, { headers: { 'User-Agent': 'Dart/3.5 (dart:io)' } }), fetchPage(path, { headers: { 'User-Agent': 'Dart/3.5 (dart:io)' } })])) {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ activityAck: id });
   }
-  const [, , daily, periods, receipts] = await readAppActivity();
+  const [feedHits, , daily, periods, receipts] = await readAppActivity();
+  expect(feedHits).toMatchObject([{ bucket: 'legacy', hits: 1 }]);
   expect(daily).toMatchObject([{ requests: 1, est_dau: 1, opens: 2 }]);
   expect(periods).toMatchObject([
     { requests: 1, active: 1, opens: 2 },

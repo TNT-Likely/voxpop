@@ -245,7 +245,10 @@ interface AppActivityBatch {
  * 客户端匿名批次计数模式：确认回执与日/周/月汇总写入同一个 D1 事务。
  * 相同批次重试时幂等返回已有确认，不重复累加。
  */
-export async function recordAppActivity(db: D1Database, batch: AppActivityBatch): Promise<boolean> {
+export async function recordAppActivity(
+  db: D1Database,
+  batch: AppActivityBatch
+): Promise<'inserted' | 'duplicate' | false> {
   const { id, days, app, channel, os } = batch;
   const todayStart = utcDayStartSec();
   const today = new Date(todayStart * 1000).toISOString().slice(0, 10);
@@ -301,12 +304,12 @@ export async function recordAppActivity(db: D1Database, batch: AppActivityBatch)
   }
   try {
     await db.batch(statements);
-    return true;
+    return 'inserted';
   } catch (error) {
     const saved = await db.prepare('SELECT fingerprint FROM app_activity_receipts WHERE day = ? AND batch_id = ?')
       .bind(latestDay, id).first<string>('fingerprint');
     if (saved === null) throw error;
-    return saved === fingerprint;
+    return saved === fingerprint ? 'duplicate' : false;
   }
 }
 
@@ -599,7 +602,7 @@ export async function exportAppRatioCsv(
     const share = dayTotal > 0 ? ((activeHits * 100) / dayTotal).toFixed(1) : '0.0';
     let est = '';
     if (cal && cal.mode !== 'none') {
-      const isAnd = r.channel === cal.androidAnchorChannel || r.os === 'Android';
+      const isAnd = r.channel !== cal.iosAnchorChannel && (r.channel === cal.androidAnchorChannel || r.os === 'Android');
       const hitSplit = {
         ios: !isAnd && r.os === 'iOS' ? activeHits : 0,
         android: isAnd ? activeHits : 0,

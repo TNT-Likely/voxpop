@@ -403,6 +403,13 @@ describe('app-metrics', () => {
       anchorHits: 220,
       totalToAnchorMultiplier: 1.73,
     });
+    // Completed-day average hits (380/d) should not be dragged down by partial today (60)
+    expect(report.avgDailyHits).toBe(380);
+    // Monthly series scales observed completed days to 30-day MAU basis (matching mauCalibration.scopedTotal = 950)
+    const decMonth = report.monthlySeries.find(m => m.period === '2026-12');
+    expect(decMonth?.estActive).toBe(950);
+    const curWeek = report.weeklySeries.find(w => w.period === '2026-W53');
+    expect(curWeek?.estActive).toBe(570);
   });
 
   it('支持仅 Android 锚点及锚点渠道暂无样本时的降级处理', () => {

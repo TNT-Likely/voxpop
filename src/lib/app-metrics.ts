@@ -395,7 +395,7 @@ export function computePeriodCalibration(opts: {
 
   for (const [ch, info] of ref.channelTotals.entries()) {
     const periodHits = info.hits * scale;
-    const isAndroidBucket = ch === andCh || info.os === 'Android';
+    const isAndroidBucket = ch !== iosCh && (ch === andCh || info.os === 'Android');
     const est = periodHits / (isAndroidBucket ? effAndLambda : effIosLambda);
     appTotalExact += est;
     if (hasIos) {
@@ -467,7 +467,7 @@ export function estimateChannelActive(
   const effIos = cal.lambdaIos ?? cal.lambdaAndroid;
   const effAnd = cal.lambdaAndroid ?? cal.lambdaIos;
   if (!effIos || !effAnd) return null;
-  const isAndroidBucket = channel === cal.androidAnchorChannel || os === 'Android';
+  const isAndroidBucket = channel !== cal.iosAnchorChannel && (channel === cal.androidAnchorChannel || os === 'Android');
   const periodHits = hits * (periodDays / cal.refDays);
   return Math.round(periodHits / (isAndroidBucket ? effAnd : effIos));
 }
@@ -591,6 +591,9 @@ export function buildAppRatioReport(input: {
   const prevDaysHits = new Map<string, { ios: number; android: number; other: number; total: number }>();
 
   const weekMap = new Map<string, AppRatioPeriodPoint>();
+  const weekCompHits = new Map<string, { ios: number; android: number; other: number }>();
+  const weekAppCompDays = new Map<string, Set<string>>();
+  const weekAppAllDays = new Map<string, Set<string>>();
   const thisWeekKey = weekKeys[weekKeys.length - 1];
   for (const wk of weekKeys) {
     weekMap.set(wk, {
@@ -598,9 +601,15 @@ export function buildAppRatioReport(input: {
       iosPct: null, androidPct: null, totalToAnchorMultiplier: null,
       estActive: null, iosEstActive: null, androidEstActive: null, isCurrent: wk === thisWeekKey,
     });
+    weekCompHits.set(wk, { ios: 0, android: 0, other: 0 });
+    weekAppCompDays.set(wk, new Set());
+    weekAppAllDays.set(wk, new Set());
   }
 
   const monthMap = new Map<string, AppRatioPeriodPoint>();
+  const monthCompHits = new Map<string, { ios: number; android: number; other: number }>();
+  const monthAppCompDays = new Map<string, Set<string>>();
+  const monthAppAllDays = new Map<string, Set<string>>();
   const thisMonthKey = monthKeys[monthKeys.length - 1];
   for (const mo of monthKeys) {
     monthMap.set(mo, {
@@ -608,16 +617,30 @@ export function buildAppRatioReport(input: {
       iosPct: null, androidPct: null, totalToAnchorMultiplier: null,
       estActive: null, iosEstActive: null, androidEstActive: null, isCurrent: mo === thisMonthKey,
     });
+    monthCompHits.set(mo, { ios: 0, android: 0, other: 0 });
+    monthAppCompDays.set(mo, new Set());
+    monthAppAllDays.set(mo, new Set());
   }
 
-  // Track unfiltered anchor hits per day/week/month so multiplier stays accurate even if filtered
+  // Track unfiltered anchor hits & observed app days per day/week/month so multipliers and period scaling stay accurate when filtered
   for (const r of activeAppRows) {
+    if (r.hits <= 0 || r.day > todayDay) continue;
+    const wkKey = isoWeekKey(r.day);
+    if (weekMap.has(wkKey)) {
+      weekAppAllDays.get(wkKey)!.add(r.day);
+      if (r.day < todayDay) weekAppCompDays.get(wkKey)!.add(r.day);
+    }
+    const moKey = r.day.slice(0, 7);
+    if (monthMap.has(moKey)) {
+      monthAppAllDays.get(moKey)!.add(r.day);
+      if (r.day < todayDay) monthAppCompDays.get(moKey)!.add(r.day);
+    }
     if (r.channel !== anchorChannel) continue;
     const p = byDay.get(r.day);
     if (p) p.anchorHits += r.hits;
-    const wk = weekMap.get(isoWeekKey(r.day));
+    const wk = weekMap.get(wkKey);
     if (wk) wk.anchorHits += r.hits;
-    const mo = monthMap.get(r.day.slice(0, 7));
+    const mo = monthMap.get(moKey);
     if (mo) mo.anchorHits += r.hits;
   }
 
@@ -672,29 +695,49 @@ export function buildAppRatioReport(input: {
       byChannel.set(chKey, chEntry);
     }
 
-    const wk = weekMap.get(isoWeekKey(r.day));
-    if (wk) {
+    const wkKey = isoWeekKey(r.day);
+    const wk = weekMap.get(wkKey);
+    if (wk && r.day <= todayDay) {
       wk.hits += r.hits;
       if (osKey === 'iOS') wk.iosHits += r.hits;
       else if (osKey === 'Android') wk.androidHits += r.hits;
       else wk.otherHits += r.hits;
+      if (r.day < todayDay) {
+        const comp = weekCompHits.get(wkKey)!;
+        if (osKey === 'iOS') comp.ios += r.hits;
+        else if (osKey === 'Android') comp.android += r.hits;
+        else comp.other += r.hits;
+      }
     }
 
-    const mo = monthMap.get(r.day.slice(0, 7));
-    if (mo) {
+    const moKey = r.day.slice(0, 7);
+    const mo = monthMap.get(moKey);
+    if (mo && r.day <= todayDay) {
       mo.hits += r.hits;
       if (osKey === 'iOS') mo.iosHits += r.hits;
       else if (osKey === 'Android') mo.androidHits += r.hits;
       else mo.otherHits += r.hits;
+      if (r.day < todayDay) {
+        const comp = monthCompHits.get(moKey)!;
+        if (osKey === 'iOS') comp.ios += r.hits;
+        else if (osKey === 'Android') comp.android += r.hits;
+        else comp.other += r.hits;
+      }
     }
   }
 
   // Apply percentages, multipliers & calibration to series
   const series = [...byDay.values()];
   let activeDays = 0;
+  let completedActiveDays = 0;
+  let completedTotalHits = 0;
   for (const p of series) {
     if (p.totalHits > 0) {
       activeDays++;
+      if (!p.isToday) {
+        completedActiveDays++;
+        completedTotalHits += p.totalHits;
+      }
       p.iosPct = round1((p.iosHits * 100) / p.totalHits);
       p.androidPct = round1((p.androidHits * 100) / p.totalHits);
     }
@@ -716,7 +759,18 @@ export function buildAppRatioReport(input: {
       wk.androidPct = round1((wk.androidHits * 100) / wk.hits);
     }
     if (wk.anchorHits > 0) wk.totalToAnchorMultiplier = round2(wk.hits / wk.anchorHits);
-    const est = estimateFromHits(wauCalibration, { ios: wk.iosHits, android: wk.androidHits, other: wk.otherHits });
+    const compDays = weekAppCompDays.get(wk.period)!.size;
+    const allDays = weekAppAllDays.get(wk.period)!.size;
+    const basis = compDays > 0
+      ? { src: weekCompHits.get(wk.period)!, scale: 7 / compDays }
+      : allDays > 0
+        ? { src: { ios: wk.iosHits, android: wk.androidHits, other: wk.otherHits }, scale: 7 / allDays }
+        : { src: { ios: 0, android: 0, other: 0 }, scale: 0 };
+    const est = estimateFromHits(wauCalibration, {
+      ios: basis.src.ios * basis.scale,
+      android: basis.src.android * basis.scale,
+      other: basis.src.other * basis.scale,
+    });
     if (est) {
       wk.estActive = est.total;
       wk.iosEstActive = est.ios;
@@ -729,7 +783,18 @@ export function buildAppRatioReport(input: {
       mo.androidPct = round1((mo.androidHits * 100) / mo.hits);
     }
     if (mo.anchorHits > 0) mo.totalToAnchorMultiplier = round2(mo.hits / mo.anchorHits);
-    const est = estimateFromHits(mauCalibration, { ios: mo.iosHits, android: mo.androidHits, other: mo.otherHits });
+    const compDays = monthAppCompDays.get(mo.period)!.size;
+    const allDays = monthAppAllDays.get(mo.period)!.size;
+    const basis = compDays > 0
+      ? { src: monthCompHits.get(mo.period)!, scale: 30 / compDays }
+      : allDays > 0
+        ? { src: { ios: mo.iosHits, android: mo.androidHits, other: mo.otherHits }, scale: 30 / allDays }
+        : { src: { ios: 0, android: 0, other: 0 }, scale: 0 };
+    const est = estimateFromHits(mauCalibration, {
+      ios: basis.src.ios * basis.scale,
+      android: basis.src.android * basis.scale,
+      other: basis.src.other * basis.scale,
+    });
     if (est) {
       mo.estActive = est.total;
       mo.iosEstActive = est.ios;
@@ -737,7 +802,11 @@ export function buildAppRatioReport(input: {
     }
   }
 
-  const avgDailyHits = activeDays > 0 ? Math.round(totalHits / activeDays) : 0;
+  const avgDailyHits = completedActiveDays > 0
+    ? Math.round(completedTotalHits / completedActiveDays)
+    : activeDays > 0
+      ? Math.round(totalHits / activeDays)
+      : 0;
   let prevTotalHits = 0;
   let prevEstDauSum = 0;
   for (const d of prevDaysHits.values()) {

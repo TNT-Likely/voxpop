@@ -94,6 +94,8 @@ The Distribution tab provides script, npm and iframe examples. Replace the origi
 
 Add `app,channel` to Allowed analytics dimensions in the poll’s Settings to identify registered apps and channels from participation links. In Audience, see successful response counts by channel alongside sampled views still in retention. Responses without attribution appear under Unknown source.
 
+When `APP_METRICS_ENABLED` is set to `"true"`, `/admin/apps` aggregates discovery requests per registered app and channel without storing IP addresses or device fingerprints. It displays `iOS : Android` and channel ratios, supports optional store-anchor calibration for DAU / WAU / MAU estimates, and runs alongside client-counted anonymous activity batches.
+
 ## Stack
 
 Cloudflare Workers, D1, optional Turnstile, and server-rendered HTML with Hono and TypeScript. The site serves its own interface, charts and QR code assets.
